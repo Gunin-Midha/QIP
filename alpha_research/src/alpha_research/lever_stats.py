@@ -100,8 +100,16 @@ def _lower_is_better(name: str) -> bool:
     (brain:PROD_CORRELATION, brain:SELF_CORRELATION, brain:POWER_POOL_CORRELATION). Until
     2026-11-26 those BRAIN checks were scored as higher-is-better, so a production
     correlation of 0.93 and one of 0.71 both counted as distance 0 to accept."""
-    return name in _LOWER_IS_BETTER or (name.startswith("brain:")
-                                        and name.endswith("CORRELATION"))
+    return name in _LOWER_IS_BETTER or name in _UNKNOWN_UNIT or (
+        name.startswith("brain:") and name.endswith("CORRELATION"))
+
+
+# BRAIN checks whose value has no known unit (OQ-2: CONCENTRATED_WEIGHT reads 0.5-0.97
+# against a limit of 0.10 on alphas truncated at 0.08, so it is not a stock's weight).
+# A failure counts as distance ``unmeasured_penalty``, not value / limit: until 2026-11-28
+# it was scored higher-is-better and counted 0, so a lead failing it looked one check away
+# from accept; as a ratio 0.86 vs 0.10 would count 7.6 and end every repair.
+_UNKNOWN_UNIT = {"brain:CONCENTRATED_WEIGHT"}
 
 
 @dataclass(frozen=True)
@@ -332,7 +340,7 @@ def _sub_floor_slack(decision: DecisionRecord | None,
 
 def _shortfall(name: str, value, threshold) -> float | None:
     """Normalized amount by which a failed gate misses its threshold, or None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or name in _UNKNOWN_UNIT:
         return None
     if name.startswith("brain:"):
         name = {"brain:LOW_SUB_UNIVERSE_SHARPE": "sub_universe"}.get(name, name)

@@ -203,8 +203,9 @@ def test_variants_one_child_per_applicable_lever(memory, candidate, playbook):
     levers = [k.lever for k in kids]
     # backfill_fields addresses both failures, so it comes first
     assert levers[0] == "backfill_fields"
-    assert {"liquidity_tilt", "rank_transform", "change_universe", "winsorize",
-            "tighten_truncation"} <= set(levers)
+    assert {"liquidity_tilt", "rank_transform", "change_universe", "winsorize"} <= set(levers)
+    # truncation left BRAIN's concentration value unchanged (AMR rescue 2026-11-28)
+    assert "tighten_truncation" not in levers
     assert len({k.candidate_id for k in kids}) == len(kids)
     assert all(k.parent_id == "iv" and k.candidate_id.startswith("iv_r1") for k in kids)
     assert any("model lever" in n for n in notes)

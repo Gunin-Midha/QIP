@@ -164,8 +164,9 @@ class Pipeline:
         self._width = max((len(self._name(c.candidate_id)) for c in candidates), default=0)
         self._open: str | None = None   # candidate whose "fetching" line is not finished
         self._tty = bool(getattr(self.out, "isatty", lambda: False)())
-        # dashboard: a live.LiveStatus that sees each batch, BRAIN's progress and decisions
-        self.live = None
+        # the dashboard's live.LiveStatus (``self.live``) is set by the caller and kept: until
+        # 2026-11-28 this line reset it, so a `cli run` batch (console output on) never
+        # reached the dashboard (running, 0 decisions while 4 were in memory)
         self._console_status_at: float | None = None
 
     def _name(self, cid: str) -> str:

@@ -21,7 +21,9 @@ Method
    a. Sharpe fails (not routed sign first), raw Sharpe S > 0 and the bar needs more than
       ``max_mechanical_sharpe_gain`` over S: mechanical levers are out; neutralizations stay
       only when BRAIN's risk-neutralized Sharpe is at least ``rn_support_share`` x the bar.
-      Information levers (blends, part levers, model rewrites) stay.
+      Information levers (blends, part levers, model rewrites) stay. Exception: when
+      concentration also fails at ``concentration_far_ratio`` x BRAIN's limit or more, the
+      ``concentration_levers`` stay (weight on few names can be what holds Sharpe down).
    b. Sub-universe fails: the ratio levers (``tilt_levers``: size/liquidity tilt, a smaller
       universe, and combinations with them) only when sub-universe Sharpe >= limit share x
       bar x ``tilt_margin``. Other reshaping levers (decay, smoothing, rank, backfill, ...)
@@ -81,6 +83,15 @@ class FeasibilityConfig:
     # levers that only cut turnover: out when returns are fitness's weak part
     turnover_levers: tuple[str, ...] = ("increase_decay", "lengthen_ts_window",
                                         "wrap_in_smoothing", "hump")
+    # concentration far over BRAIN's limit (CONCENTRATED_WEIGHT value >= this x limit): the
+    # weight sits on few names and that can be what holds the Sharpe down, so the
+    # concentration levers are not left out by the Sharpe-gap rule (2026-11-28: AMR lead
+    # r01a140_001, Sharpe 1.31 needing x1.21, concentration 0.61-0.97 vs 0.10 in every
+    # child, got only blends and part tests). 0 = off.
+    concentration_far_ratio: float = 3.0
+    # not tighten_truncation: truncation 0.02 left every number of that alpha unchanged
+    concentration_levers: tuple[str, ...] = ("swap_sibling_field", "backfill_fields",
+                                             "rank_transform", "winsorize")
 
     @classmethod
     def from_dict(cls, raw) -> "FeasibilityConfig":
@@ -100,7 +111,7 @@ class FeasibilityConfig:
                 if not isinstance(v, bool):
                     raise ConfigError("agents config: repair.feasibility.enabled must be "
                                       "true or false")
-            elif f.name in ("tilt_levers", "turnover_levers"):
+            elif f.name in ("tilt_levers", "turnover_levers", "concentration_levers"):
                 if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
                     raise ConfigError(f"agents config: repair.feasibility.{f.name} must "
                                       f"be a list of lever names")
@@ -201,6 +212,15 @@ def information(name: str, mechanical: bool) -> bool:
     return name in BLEND_LEVERS or name in PART_LEVERS or not mechanical
 
 
+def concentration_far(result, failing: Collection[str], config: FeasibilityConfig) -> bool:
+    """Concentration fails at ``concentration_far_ratio`` x BRAIN's limit or more."""
+    if "concentration" not in failing or not config.concentration_far_ratio or result is None:
+        return False
+    cv = ((getattr(result, "check_values", None) or {}).get("CONCENTRATED_WEIGHT") or {})
+    v, lim = cv.get("value"), cv.get("limit")
+    return _num(v) and _num(lim) and lim > 0 and v >= config.concentration_far_ratio * lim
+
+
 def blocked(name: str, *, mechanical: bool, decision, result, failing: Collection[str],
             sign_first: bool, config: FeasibilityConfig) -> str | None:
     """Why ``name`` cannot close this alpha's gap (method step 1), or None."""
@@ -209,7 +229,10 @@ def blocked(name: str, *, mechanical: bool, decision, result, failing: Collectio
     parts = _parts(name)
     bar = sharpe_bar(decision, result)
     s = result.sharpe if _num(result.sharpe) else None
+    concentrated = concentration_far(result, failing, config) and any(
+        p in config.concentration_levers for p in parts)
     if "sharpe" in failing and not sign_first and s is not None and s > 0 and bar \
+            and not concentrated \
             and bar / s - 1 > config.max_mechanical_sharpe_gain and name != "flip_sign" \
             and not information(name, mechanical):
         need = bar / s

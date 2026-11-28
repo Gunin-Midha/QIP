@@ -159,7 +159,7 @@ repair:
   # repairs + 4 new alphas. Model calls are the scarce budget: at most
   # model_levers_per_wave model-written fixes per wave, the rest are mechanical.
   fixes_per_wave: 4
-  waves_per_round: 2               # repair waves a round may start (first, or in freed slots)
+  waves_per_round: 3               # repair waves a round may start (first, or in freed slots); 3 since 2026-11-28 (owner, was 2)
   fill_freed_slots: true           # owner 2026-11-23: each alpha is decided as it finishes; a
                                    # ready wave takes a BRAIN slot freed mid-batch at once
   model_levers_per_wave: 1
@@ -184,6 +184,11 @@ repair:
     weak_part_ratio_share: 0.6         # drop_weak_legs: part ratio below 0.6 x limit share is weak
     weak_part_sharpe_share: 0.5        # ... or Sharpe alone below 0.5 x the best part
     strong_part_share: 0.9             # ... when the best part alone has >= 0.9 x the whole's Sharpe
+    # concentration >= 3 x BRAIN's limit: its levers are kept despite the Sharpe gap
+    # (2026-11-28, AMR model39 lead: 0.61-0.97 vs 0.10, only blends were tried); 0 = off.
+    # tighten_truncation is not one: truncation 0.02 left every number of that alpha unchanged
+    concentration_far_ratio: 3.0
+    concentration_levers: [swap_sibling_field, backfill_fields, rank_transform, winsorize]
   # Wave size by how close and how real the alpha is (owner 2026-11-23: many fixes only for
   # alphas that are really close and have value). Distance to accept = sum of each failing
   # check's normalized shortfall (lever_stats.distance). In memory on 2026-11-23 both

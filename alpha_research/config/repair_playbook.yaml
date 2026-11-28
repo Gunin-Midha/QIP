@@ -103,14 +103,18 @@ turnover:
   - lever: model_repair
     step: {}
 concentration:
+  # 2026-11-28 AMR rescue: the check followed the field, not the shape. The same alpha on a
+  # sibling field (same dataset and stem, e.g. sector_value_momentum_rank_float for
+  # ..._float_3) passed with the same Sharpe; truncation 0.02 changed no number (BRAIN's
+  # value is not a stock's weight), so tighten_truncation is no longer a concentration lever.
+  - lever: swap_sibling_field       # siblings.py: a field that fails the check in this market
+    step: {min_fails: 1, variant_parts: [float, int]}
   - lever: backfill_fields          # few names with data -> few names carry the weight
     step: {lookback: 63}
   - lever: rank_transform
     step: {}
   - lever: winsorize
     step: {std: 3}
-  - lever: tighten_truncation
-    step: {to: 0.05}
   - lever: model_repair
     step: {}
 self_correlation:

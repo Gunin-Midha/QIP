@@ -27,6 +27,30 @@ gates:
   # theme/pyramid/competition matches, Osmosis allocation, Power Pool description and
   # correlation. WARNING and PENDING are not PASS/FAIL, so they never block.
   brain_checks_ignored: []
+  # 2026-11-28 (owner: general fix after AMR lead r01a140_001): BRAIN's submission check
+  # reports some failing checks as WARNING with a value and limit. Every such WARNING in
+  # memory (77, ASI/AMR/IND/CHN) was beyond its limit, none on an accepted or pending alpha.
+  # A WARNING beyond its limit on the side named here is a failed brain:<CHECK> gate, so it
+  # routes repairs (CONCENTRATED_WEIGHT 0.61 vs 0.10 had been ignored). CLUSTER_TEST stays
+  # out (its meaning is unknown, OQ-17); submission checks are never counted this way.
+  warning_beyond_limit:
+    LOW_SHARPE: below
+    LOW_FITNESS: below
+    LOW_RETURNS: below
+    LOW_2Y_SHARPE: below
+    IS_LADDER_SHARPE: below
+    LOW_SUB_UNIVERSE_SHARPE: below
+    LOW_TURNOVER: below
+    HIGH_TURNOVER: above
+    CONCENTRATED_WEIGHT: above
+    LOW_ROBUST_UNIVERSE_SHARPE: below
+    LOW_ROBUST_UNIVERSE_SHARPE.WITH_RATIO: below
+    LOW_ROBUST_UNIVERSE_RETURNS: below
+    LOW_INVESTABILITY_CONSTRAINED_SHARPE: below
+    LOW_ASI_JPN_SHARPE: below
+    LOW_GLB_AMER_SHARPE: below
+    LOW_GLB_APAC_SHARPE: below
+    LOW_GLB_EMEA_SHARPE: below
   submission_checks:
     - REGULAR_SUBMISSION
     - MATCHES_THEMES

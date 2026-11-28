@@ -1335,3 +1335,93 @@ of memory BRAIN refused 20 alphas: 14 by how the expression was written, all now
   attribute "d"'): `group_rank(x, group=country)`, `ts_product(x, d=5)`.
 The Generator (gen-v18), Critic (critic-v7) and Repair Agent (repair-v13) prompts state both
 rules; the validator enforces them whatever a model writes.
+
+## Concentration and WARNING checks; AMR model39 rescue file (2026-11-28, owner)
+
+Run rs20261128092220 (USA/EUR/AMR): AMR model39 lead `r01a140_001` (model39 value-momentum
+change + 0.5 x analyst69 EBIT EPS level, Sharpe 1.31, fitness 1.11) and all its children fail
+CONCENTRATED_WEIGHT 0.50-0.97 against a limit of 0.10 (truncation 0.08, ~590 names held, so
+the value is not one stock's weight; unit still unknown, OQ-2). Its model39 part alone 0.87,
+its analyst part alone passes. In AMR memory, alphas on `sector/industry_value_momentum_rank_
+float_3` failed the check 10 of 11 times; alphas on the siblings `sector_value_momentum_rank`
+and `_float` passed 5 of 5. Every AMR alpha so far used truncation 0.08.
+
+Why the pipeline could not fix it:
+1. The base's CONCENTRATED_WEIGHT, LOW_SHARPE and IS_LADDER_SHARPE came back WARNING (value
+   and limit given) in BRAIN's submission check, so only our Sharpe threshold failed; the
+   alpha was routed "sharpe" alone.
+2. A failed brain:CONCENTRATED_WEIGHT counted 0 in the distance to accept (scored
+   higher-is-better, like the correlation checks before 2026-11-26).
+3. Sharpe needed x1.21, so the feasibility rule left out every mechanical lever, including
+   all concentration levers; AMR has no risk-neutralized stats, so no neutralization either.
+   Only blends, part tests and reweighting ran; none acts on concentration.
+4. Breadth blends left out every dataset the alpha reads any field of, so analyst69 breadth
+   (the recipe of the EUR, CHN, IND and GBR accepts) was never offered.
+
+Built:
+- `gates.warning_beyond_limit` ({check: above|below}, thresholds.yaml): a WARNING whose value
+  is beyond the limit BRAIN sent is a failed `brain:<CHECK>` gate
+  (`evaluator.warnings_beyond_limit`). Every such WARNING in memory (77, ASI/AMR/IND/CHN) was
+  beyond its limit and none was on an accepted or pending alpha; CLUSTER_TEST is not listed.
+  Replay over memory: 18 decisions change, 12 repair -> reject / recent_sharpe (the 2-year or
+  ladder Sharpe was a far miss, so the "every failing class must be a near miss" rule now
+  sees it), 6 repair -> repair with class recent_sharpe; none of the 12 is an ancestor of any
+  of the 11 accepts. Stored decisions are not re-decided.
+- Distance: brain:CONCENTRATED_WEIGHT is lower-is-better for slack and counts the
+  `unmeasured_penalty` (0.5) in the distance, not value / limit (unit unknown).
+- Feasibility: `concentration_far_ratio` 3.0 and `concentration_levers` (backfill_fields,
+  rank_transform, winsorize, tighten_truncation): with concentration at 3x BRAIN's limit or
+  more, those levers are kept despite the Sharpe gap.
+- Breadth blends leave out a dataset only when the alpha already reads one of its revision
+  families (up or down field), not any field of it.
+`tests/test_warning_checks.py`.
+
+Rescue file `candidates/rescue_20261128_amr.json` (6): truncation 0.02 (does the check respond
+to truncation?), sector instead of country grouping, the sibling field
+`sector_value_momentum_rank_float`, analyst69 net revision breadth alone (net income, sales,
+operating profit 4-week revisions; never measured in AMR), the model39 part 1:1 with that
+breadth at truncation 0.05, the sibling field 1:1 with the breadth. Not built until its results
+are in: a lever that swaps a field for a sibling whose alphas pass concentration in the
+market.
+
+### AMR rescue results; sibling-field lever (2026-11-28, later)
+
+`candidates/rescue_20261128_amr.json` (no accept): truncation 0.02 left every number of the
+lead unchanged (Sharpe 1.31, fitness 1.11, CONCENTRATED_WEIGHT 0.606), so BRAIN's value is not
+a stock's weight and truncation is no concentration lever; sector instead of country grouping
+Sharpe 1.47 (+0.16), concentration still 0.67; the sibling field
+`sector_value_momentum_rank_float` cleared concentration at the same Sharpe (1.30); analyst69
+net revision breadth alone Sharpe 0.77 (2014-17 near 0), blended 1.23-1.24: the breadth recipe
+of the EUR/CHN/IND/GBR accepts does not carry to AMR. Left: Sharpe (best 1.47 vs 1.58) and the
+IS ladder (weak 2020, 2023).
+
+Built: mechanical lever `swap_sibling_field` (`siblings.py`, first in the playbook's
+concentration entry, in `feasibility.concentration_levers`). Siblings = fields of one dataset
+whose ids share a stem once trailing `float`/`int` parts, and a digit right after one, are
+removed (`_rank`, `_rank_float`, `_rank_float_3`); a bare trailing digit is a horizon or item
+(`skew_60`/`skew_20`), not a sibling. The field swapped fails the check (FAIL or WARNING beyond
+limit) more often than it passes in the market's memory; the sibling is the best-recorded one
+that does not, then the least used. `tighten_truncation` left the concentration entry and the
+concentration lever list. Replay: of 158 concentration failures in memory the lever rewrites
+29 (AMR `*_float_3` -> `_float`, IND `industry_value_momentum_rank_float` -> `_rank`), no
+horizon swaps. IND rescue file gains `r2c_sibling` (truncation 0.02 dropped).
+
+### IND rescue results; sibling lever judged on the field alone; dashboard fix (2026-11-28, later)
+
+`candidates/rescue_20261128_ind.json` (IND lead r01a160_001's best child r1c_r2c, Sharpe 2.82,
+failing only CONCENTRATED_WEIGHT): all six still fail the check: decay 12 (Sharpe 2.85,
+fitness 3.37), the ranked final sum (2.79), half-weight breadth (2.62), truncation 0.05, the
+sibling field `industry_value_momentum_rank` (identical numbers: the field is ranked at once,
+so the integer and float ranks give the same signal) and r2b ranked at truncation 0.05 (also
+fails robust-universe). In this lineage the check fails whenever the breadth partner or a
+double EPS-trend weight joins the value-momentum x reversal part; the submitted IND alpha
+with the same breadth items passed it. Lineage dropped (out of budget, 18 of 12).
+
+Sibling lever: a field's concentration record now counts only alphas that read that field
+alone (base fields and groups aside); counting every alpha that reads it blamed the analyst
+partners' failures on `industry_value_momentum_rank_float`. Replay: 18 of 164 concentration
+failures in memory get a swap (AMR `*_float_3`), none in IND.
+
+Dashboard: `Pipeline._begin_batch` reset `pipeline.live`, so a `cli run` batch with console
+output showed "running, 0 decisions" while it decided alphas. Research runs were not affected.
+Test: `test_a_cli_batch_with_console_output_reaches_the_dashboard`.

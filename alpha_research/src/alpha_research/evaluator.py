@@ -208,6 +208,31 @@ def unfinished_checks(result: ResultRecord | None) -> dict[str, str]:
     return out
 
 
+_WARNING = re.compile(r"^brain_check_not_counted: ([A-Z0-9_.]+)='WARNING' value (\S+) limit (\S+)")
+
+
+def warnings_beyond_limit(result: ResultRecord | None,
+                          sides: Iterable[tuple[str, str]]) -> dict[str, tuple[float, float]]:
+    """{check: (value, limit)} for BRAIN checks reported as WARNING whose value is beyond
+    the limit BRAIN sent, on the failing side given in ``sides`` (``gates.
+    warning_beyond_limit``). BRAIN's submission check reports some failing checks as WARNING
+    (LOW_SHARPE, CONCENTRATED_WEIGHT, IS_LADDER_SHARPE on the same alpha); ``brain_api``
+    keeps them out of ``checks`` and in the notes, which this reads."""
+    side = dict(sides)
+    out = {}
+    for n in (result.notes if result is not None else []):
+        m = _WARNING.match(n)
+        if not m or m.group(1) not in side:
+            continue
+        try:
+            v, lim = float(m.group(2)), float(m.group(3))
+        except ValueError:
+            continue
+        if (v > lim) if side[m.group(1)] == "above" else (v < lim):
+            out[m.group(1)] = (v, lim)
+    return out
+
+
 def run_gates(result: ResultRecord, config: Config) -> list[GateResult]:
     g = gates_for(result, config)
     gates = [
@@ -256,6 +281,13 @@ def run_gates(result: ResultRecord, config: Config) -> list[GateResult]:
                 continue
             gates.append(GateResult(BRAIN_GATE_PREFIX + name, ok, value, threshold,
                                     "BRAIN check " + ("PASS" if ok else "FAIL")))
+        for name, (value, limit) in sorted(
+                warnings_beyond_limit(result, g.warning_beyond_limit).items()):
+            if name in ignored or name in submission or name in (result.checks or {}):
+                continue
+            gates.append(GateResult(BRAIN_GATE_PREFIX + name, False, value, limit,
+                                    "BRAIN check WARNING beyond its limit, counted as FAIL "
+                                    "(gates.warning_beyond_limit)"))
         for name, state in sorted(unfinished_checks(result).items()):
             if name in ignored or name in submission or name in (result.checks or {}):
                 continue

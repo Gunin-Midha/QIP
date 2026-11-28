@@ -110,6 +110,8 @@ from .lever_stats import (PINNED_LAST, LeverStats, RepairLearningConfig, combo_p
 from .llm import LLMClient, ModelDown
 from . import legs
 from .legs import DROP_LEVER, LEG_LEVER, RECIPE_LEVER, REWEIGHT_LEVER
+from . import siblings
+from .siblings import SIBLING_LEVER
 from .memory import MemoryStore
 from .prompts import repair_system, repair_user
 from .repair import Lever, Playbook
@@ -149,7 +151,7 @@ LEVER_KINDS = {
     "set_neutralization": "neutralization",
     "change_universe": "universe", "liquidity_tilt": "universe", "size_tilt": "universe",
     "backfill_fields": "data", "flip_sign": "sign",
-    RECIPE_LEVER: "blend", DROP_LEVER: "parts",
+    RECIPE_LEVER: "blend", DROP_LEVER: "parts", SIBLING_LEVER: "data",
 }
 
 
@@ -1123,7 +1125,13 @@ class RepairAgent:
             used = set(analyze(base.expression, self.spec).fields_used)
         except FastExprError:
             used = set()
-        own = {base.dataset, c.dataset} | {(meta.get(f) or {}).get("dataset") for f in used}
+        # left out: the alpha's own datasets, and a dataset whose revision families (up and
+        # down fields) it already reads. A part that reads another field of a revision
+        # dataset (AMR lead 2026-11-28: model39 + the analyst69 EPS level) does not hold
+        # its breadth, so that dataset's breadth stays a partner.
+        own = {base.dataset, c.dataset} | {
+            ds for ds, fs in fams.items()
+            if any(f.up in used or f.down in used for f in fs)}
         accepted = [o["candidate"].expression for o in outcomes
                     if o["decision"] is not None and o["decision"].decision == "accept"]
         plan = breadth.variants(fams, own, cfg, proven=breadth.accepted_datasets(fams, accepted),
@@ -1392,6 +1400,8 @@ class RepairAgent:
             return self._recipe_blend(c, lever.step, result, out)
         if lever.name == DROP_LEVER:
             return self._drop_weak_legs(c, decision, result, out)
+        if lever.name == SIBLING_LEVER:
+            return self._swap_sibling(c, lever.step or {}, out)
         parts = self._parts(c, getattr(self, "_outcomes", None)
                             or self.memory.candidate_outcomes())
         if lever.name == REWEIGHT_LEVER and sum(r["result"] is not None for r in parts) < 2:
@@ -1695,6 +1705,31 @@ class RepairAgent:
                 out.notes.append(f"{LEG_LEVER}: part {i} of {len(legs.split_legs(c.expression, self.spec, n))}")
         return kids
 
+    def _swap_sibling(self, c: CandidateRecord, step: Mapping,
+                      out: RepairOutcome) -> CandidateRecord:
+        """A field that carries BRAIN's concentration failure in this market swapped for a
+        sibling that does not (siblings.py)."""
+        outcomes = getattr(self, "_outcomes", None) or self.memory.candidate_outcomes()
+        meta = self._meta(c.region, c.delay)
+        parts = tuple(step.get("variant_parts", siblings.DEFAULT_VARIANT_PARTS))
+        try:
+            fields = expression_fields(c.expression, self.spec)
+        except FastExprError as exc:
+            raise LeverNotApplicable(f"expression does not parse: {exc}") from exc
+        pick = siblings.choose(fields, meta,
+                               siblings.records(outcomes, c.region, c.delay, self.spec),
+                               alone=siblings.records(outcomes, c.region, c.delay, self.spec,
+                                                      alone=True),
+                               min_fails=int(step.get("min_fails", 1)), variant_parts=parts)
+        if pick is None:
+            raise LeverNotApplicable("no field of the alpha fails the concentration check "
+                                     "on its own (alphas reading only it) more often than "
+                                     "it passes and has a sibling that does not")
+        field, sib, why = pick
+        stmts = tuple(_rename(x, {field: sib}) for x in parse(c.expression))
+        out.notes.append(f"{SIBLING_LEVER}: {field} -> {sib} ({why})")
+        return dataclasses.replace(c, expression=render(stmts))
+
     def _recipe_blend(self, c: CandidateRecord, step: Mapping, result,
                       out: RepairOutcome) -> CandidateRecord:
         """An accepted blend's partner from this market blended into ``c`` (legs.py)."""
@@ -1781,7 +1816,7 @@ def _rank_text(expression: str, spec: FastExprSpec) -> str:
 
 def _mechanical(name: str) -> bool:
     parts = combo_parts(name)
-    return name in MECHANICAL or name in (RECIPE_LEVER, DROP_LEVER) or bool(
+    return name in MECHANICAL or name in (RECIPE_LEVER, DROP_LEVER, SIBLING_LEVER) or bool(
         parts and all(x in MECHANICAL for x in parts))
 
 

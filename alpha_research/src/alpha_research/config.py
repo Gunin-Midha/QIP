@@ -43,6 +43,12 @@ class GatesConfig:
     # verdict for the matching check when BRAIN reports it; the overfitting, pool-diversity
     # and risk checks are recorded but never change the decision (pipeline.py)
     brain_checks_only: bool = False
+    # BRAIN checks counted as failed when BRAIN reports them as WARNING with a value beyond
+    # the limit it sends ({check: "above" | "below"}: the side of the limit that fails).
+    # 2026-11-28: every such WARNING in memory (77: ASI, AMR, IND, CHN) was beyond its
+    # limit; an AMR lead's CONCENTRATED_WEIGHT 0.61 vs 0.10 came back WARNING and was never
+    # routed to concentration (evaluator.warnings_beyond_limit)
+    warning_beyond_limit: tuple[tuple[str, str], ...] = ()
 
 
 # gate keys a region override may set, with their allowed range
@@ -234,6 +240,15 @@ def _opt_names(sec: dict, section: str, key: str) -> tuple[str, ...]:
     return tuple(v)
 
 
+def _opt_sides(sec: dict, section: str, key: str) -> tuple[tuple[str, str], ...]:
+    """Optional {name: "above" | "below"} mapping; missing means none."""
+    v = sec.get(key) or {}
+    if not isinstance(v, dict) or not all(isinstance(k, str) and k and x in ("above", "below")
+                                          for k, x in v.items()):
+        raise ConfigError(f'{section}.{key} must map check names to "above" or "below"')
+    return tuple(sorted(v.items()))
+
+
 def _date(sec: dict, section: str, key: str) -> date | None:
     v = _key(sec, section, key)
     if v is None:
@@ -264,6 +279,7 @@ def config_from_dict(raw: Any, source: str = "<dict>") -> Config:
         submission_checks=_opt_names(g, "gates", "submission_checks"),
         limits_from_brain=_opt_bool(g, "gates", "limits_from_brain"),
         brain_checks_only=_opt_bool(g, "gates", "brain_checks_only"),
+        warning_beyond_limit=_opt_sides(g, "gates", "warning_beyond_limit"),
     )
     if (gates.turnover_min is not None and gates.turnover_max is not None
             and gates.turnover_min > gates.turnover_max):

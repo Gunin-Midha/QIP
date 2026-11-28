@@ -167,3 +167,23 @@ def test_a_rejected_alpha_a_lever_can_now_fix_is_re_decided(memory, config, play
     assert memory.decisions_for("ind_1")[-1].decision == "repair"
     # decided once: a second pass finds nothing (its latest decision is no longer a reject)
     assert Pipeline(config, playbook, None, memory).reevaluate_rejected() == []
+
+
+def test_a_cli_batch_with_console_output_reaches_the_dashboard(tmp_path, config, playbook):
+    # 2026-11-28: _begin_batch reset pipeline.live, so `cli run` (console on) showed
+    # "running, 0 decisions" on the dashboard while the batch decided alphas
+    from alpha_research.live import LiveStatus
+    entries = load_candidate_file(CANDIDATES_FILE)[:4]
+    client = FixtureBrainClient(BRAIN_DIR, {e.candidate.candidate_id: e.meta["fixture_id"]
+                                            for e in entries if e.meta.get("fixture_id")})
+    vc = VirtualClock()
+    memory = MemoryStore(tmp_path / "data")
+    pipe = Pipeline(config, playbook, client, memory, sleep=vc.sleep, clock=vc.clock,
+                    out=io.StringIO())
+    pipe.live = LiveStatus(tmp_path, "batchtest", kind="batch")
+    outcomes = pipe.run([e.candidate for e in entries])
+    snap = json.loads((tmp_path / "live" / "batchtest.json").read_text())
+    assert len(snap["decisions"]) == len(outcomes) == 4
+    assert sum(snap["counts"][k] for k in ("accept", "repair", "reject", "pending",
+                                           "duplicate")) == 4
+    memory.close()
