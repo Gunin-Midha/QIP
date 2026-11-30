@@ -67,7 +67,7 @@ import signal
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -89,8 +89,10 @@ from .generator import (AlphaGenerator, GenerationError, GenerationSettings, Gen
                         Source, dataset_appeal, dataset_catalog_for, dataset_category,
                         dataset_facts, field_role, load_dataset_meta)
 from .llm import (CallFailed, EmptyReply, LLMClient, LLMUnavailable, ModelDown, RateLimited,
+                  ServerBusy,
                   RequestTooLarge, provider_of)
 from .memory import MemoryStore
+from .legs import evidence_datasets
 from .orchestrator import Orchestrator, balance_slots, consolidate
 from . import power_pool
 from .pipeline import Pipeline
@@ -125,6 +127,7 @@ log = logging.getLogger(__name__)
 
 EMPTY_REPLIES_DOWN = 3       # empty replies in a row (after the cap retry) before a model is down
 PAUSE_MAX_SECONDS = 1800.0   # a 429 asking for at most this long pauses the model, not downs it
+SERVER_BUSY_DOWN = 3         # server-error pauses in a row (llm.ServerBusy) before a model is down
 
 
 class CallCounter:
@@ -141,6 +144,7 @@ class CallCounter:
         self.empty_streak: dict[str, int] = {}
         self.paused: dict[str, float] = {}    # model -> clock time its pause ends
         self.pauses: dict[str, int] = {}      # model -> pauses so far
+        self.busy_streak: dict[str, int] = {}  # model -> server-error pauses in a row
         self.stopped: str | None = None   # set by Ctrl-C: no new model calls (lessons aside)
         self.clock = clock
         self.pause_max_seconds = pause_max_seconds
@@ -204,6 +208,11 @@ class BudgetedLLM:
             # a stated wait up to pause_max_seconds pauses the model (Groq's daily limit
             # asked for 13 minutes in run rs20261127153052); a longer one (a daily quota)
             # takes it out for the run
+            if isinstance(exc, ServerBusy):
+                streak = c.busy_streak[self.model] = c.busy_streak.get(self.model, 0) + 1
+                if streak >= SERVER_BUSY_DOWN:
+                    c.down[self.model] = f"{streak} server-error pauses in a row: {exc.reason}"
+                    raise ModelDown(self.model, c.down[self.model]) from exc
             if exc.wait <= c.pause_max_seconds:
                 c.paused[self.model] = c.clock() + exc.wait + 1
                 c.pauses[self.model] = c.pauses.get(self.model, 0) + 1
@@ -218,6 +227,7 @@ class BudgetedLLM:
             c.down[self.model] = str(exc)
             raise ModelDown(self.model, str(exc)) from exc
         c.empty_streak[self.model] = 0
+        c.busy_streak[self.model] = 0
         return reply
 
 
@@ -961,6 +971,7 @@ class ResearchRun:
         self.live = None                   # dashboard: live.LiveStatus (attach_live)
         self._new_arms: list[tuple] = []   # arms added during the run, to credit (_seed_new_arms)
         self._evidence = None              # (round, {(dataset, region, delay): best |Sharpe|})
+        self._evidence_cache: dict[str, frozenset] = {}   # candidate id -> evidence datasets
         self.current_round = 0
         self.max_rounds = None
         self.dropped_on_stop: list[str] = []   # screened alphas not sent to BRAIN after Ctrl-C
@@ -980,6 +991,11 @@ class ResearchRun:
         self.overfitting_flags: list[dict] = []   # deflated-Sharpe misses, recorded only
         self.warm_started = self._warm_start()
         self.region_sims, self.run_regions = self._pick_regions()
+        # new-alpha slots are split by simulations before this run plus this run's NEW
+        # alphas (owner 2026-11-30): repairs of GBR/IND leads in run rs20261130074705 counted
+        # as their regions' turns, so nearly every new alpha went to ASI
+        self.region_start = dict(self.region_sims)
+        self.region_fresh: Counter = Counter()
         # arms outside the rotation that may run repairs of a close lead (no new alphas)
         self.lead_arms: set[tuple] = set()
         self.cross_region: list[dict] = []
@@ -1104,7 +1120,7 @@ class ResearchRun:
             return set()
         if self._evidence is None or self._evidence[0] != self.current_round:
             best: dict[tuple, float] = {}
-            for o in self.memory.candidate_outcomes():
+            for o in self._with_evidence(self.memory.candidate_outcomes()):
                 c, r = o["candidate"], o["result"]
                 if r is None or r.status != "complete":
                     continue
@@ -1112,9 +1128,10 @@ class ResearchRun:
                 rn = ((r.alt_stats or {}).get("risk_neutralized") or {}).get("sharpe")
                 if isinstance(rn, (int, float)) and not isinstance(rn, bool):
                     vals.append(abs(rn))
-                if vals:
-                    k = (c.dataset, c.region, c.delay)
-                    best[k] = max(best.get(k, 0.0), max(vals))
+                for ds in o["datasets"]:
+                    if vals:
+                        k = (ds, c.region, c.delay)
+                        best[k] = max(best.get(k, 0.0), max(vals))
             self._evidence = (self.current_round, best)
         best = self._evidence[1]
         cut = self.agents.evidence_sharpe
@@ -1566,13 +1583,29 @@ class ResearchRun:
         return (self.seen_limits.get((region, delay), {}).get("LOW_SHARPE")
                 or self.pipeline.config.for_settings(region, delay).gates.sharpe_min)
 
+    def _with_evidence(self, outcomes: list[dict]) -> list[dict]:
+        """``outcomes`` with ``datasets``: the datasets each result is evidence for
+        (legs.evidence_datasets, cached per candidate), used by the Arm Designer and the
+        Director's evidence floor instead of the candidate's label."""
+        out = []
+        for o in outcomes:
+            c = o["candidate"]
+            ds = self._evidence_cache.get(c.candidate_id)
+            if ds is None:
+                meta = self.catalog_of(c.region, c.delay)[1]
+                ds = frozenset(evidence_datasets(c, self.spec, meta or {}))
+                self._evidence_cache[c.candidate_id] = ds
+            out.append({**o, "datasets": ds})
+        return out
+
     def _refresh_dead(self, outcomes: list[dict] | None = None) -> None:
         """Datasets dead in the run's markets (arm_designer.dead_datasets); a line for each
         newly dead one."""
         cfg = self.agents.designer
         if cfg.dead_after_alphas <= 0 and cfg.thin_dead_after <= 0:
             return
-        outcomes = outcomes if outcomes is not None else self.memory.candidate_outcomes()
+        outcomes = self._with_evidence(
+            outcomes if outcomes is not None else self.memory.candidate_outcomes())
         markets = {(k[1], k[4]) for k in self.arms if self._in_run(k)}
         for region, delay in sorted(markets):
             meta = self.catalog_of(region, delay)[1]
@@ -1595,7 +1628,7 @@ class ResearchRun:
         that market for this run; the plan still gives the markets, their catalogs, base
         settings and seeds."""
         cfg = self.agents.designer
-        outcomes = self.memory.candidate_outcomes()
+        outcomes = self._with_evidence(self.memory.candidate_outcomes())
         self._refresh_dead(outcomes)
         markets: dict[tuple, list[tuple]] = {}
         for k in list(self.arms):
@@ -2030,7 +2063,8 @@ class ResearchRun:
         # rotation: slots to the run's regions with the fewest simulations so far (memory
         # plus this run), then the Director picks arms within each region
         regions = [r for r in self.run_regions if any(k[1] == r for k in live)]
-        per_region = balance_slots(slots, {r: self.region_sims[r] for r in regions})
+        per_region = balance_slots(slots, {r: self.region_start.get(r, 0)
+                                           + self.region_fresh[r] for r in regions})
         alloc = {k: 0 for k in self.director.arms}
         for r, n in per_region.items():
             if n:
@@ -2462,6 +2496,8 @@ class ResearchRun:
         if outcome.result is not None and outcome.result.status != "invalid":
             self.sims_used += 1
             self.region_sims[cand.region] = self.region_sims.get(cand.region, 0) + 1
+            if cand.lever in (None, "", "critic_revision"):
+                self.region_fresh[cand.region] += 1
         item = {"candidate_id": cand.candidate_id, "decision": outcome.decision,
                 "failure_class": outcome.failure_class}
         log["outcomes"].append(item)

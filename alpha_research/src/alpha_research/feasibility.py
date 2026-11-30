@@ -34,6 +34,11 @@ Method
    c. Sub-universe fails, the sub-universe Sharpe is below limit share x bar, and the alpha's
       own ratio (sub-universe / full Sharpe) is below ``blend_min_parent_ratio_share`` x the
       limit share: blends are out (the base has no large-cap part to blend onto).
+   e. (removed 2026-11-30) A factor neutralization is NOT blocked for a sub/robust-universe
+      failure by a low risk-neutralized Sharpe: IND r02a92_001_c1_r2b (raw 2.24,
+      risk-neutralized 1.21) kept Sharpe 2.24 under STATISTICAL and its robust-universe
+      Sharpe rose 0.77 -> 0.92, the largest gain of six variants. BRAIN's risk-neutralized
+      Sharpe does not predict the Sharpe under a factor neutralization of the alpha itself.
    d. Fitness fails (Sharpe and turnover pass) and returns are its weak part (``returns_weak``: LOW_RETURNS fails, or
       even turnover cut to BRAIN's 12.5% floor at the same Sharpe and returns would give
       less than ``returns_margin`` x the fitness bar; cuts also lose returns): the turnover

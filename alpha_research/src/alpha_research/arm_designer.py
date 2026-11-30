@@ -164,6 +164,15 @@ def _best_sharpe(result) -> float | None:
     return max(vals) if vals else None
 
 
+def credited(o: dict) -> set:
+    """Datasets an outcome is evidence for: ``o["datasets"]`` when the research loop set it
+    (legs.evidence_datasets: tilt factors left out), else the candidate's label."""
+    ds = o.get("datasets")
+    if ds is not None:
+        return set(ds)
+    return {o["candidate"].dataset} if o["candidate"].dataset else set()
+
+
 def _prod_failed(decision) -> bool:
     return decision is not None and any(
         g.passed is False and g.name.endswith(CHECK_PROD) for g in decision.gate_results)
@@ -176,8 +185,9 @@ def score_datasets(candidates: Mapping[str, dict], outcomes: list[dict], region:
     ours: dict[str, list[dict]] = {}
     for o in _market(outcomes, region, delay):
         r = o["result"]
-        if r is not None and r.status == "complete" and o["candidate"].dataset:
-            ours.setdefault(o["candidate"].dataset, []).append(o)
+        if r is not None and r.status == "complete":
+            for ds in credited(o):
+                ours.setdefault(ds, []).append(o)
     counts = sorted(c["alpha_count"] for c in candidates.values()
                     if c.get("alpha_count") is not None)
     top_value = max((c["value_score"] for c in candidates.values()
@@ -345,9 +355,10 @@ def dead_datasets(outcomes: list[dict], region: str, delay: int, bar: float,
     for o in outcomes:
         c, r = o["candidate"], o["result"]
         if c.region != region or c.delay != delay or c.lever not in FRESH_LEVERS \
-                or r is None or r.status != "complete" or not c.dataset:
+                or r is None or r.status != "complete":
             continue
-        seen.setdefault(c.dataset, []).append(_best_sharpe(r) or 0.0)
+        for ds in credited(o):
+            seen.setdefault(ds, []).append(_best_sharpe(r) or 0.0)
     cut = config.dead_sharpe_share * bar
 
     def need(ds: str) -> int:

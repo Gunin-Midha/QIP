@@ -81,6 +81,9 @@ class BlendConfig:
     weights: tuple[float, ...] = (1.0, 2.0)
     max_partners_per_lineage: int = 4
     partner_alone_per_wave: int = 1
+    # partner-alone tests along one lineage, each dataset at most once (owner 2026-11-30:
+    # IND r02a92_001_c1_r2b spent three waves on one partner test each, insiders1 twice)
+    partner_alone_per_lineage: int = 2
     min_overlap_days: int = 120
     min_mechanism_chars: int = 40
     stable_year_share: float = 0.5
@@ -112,7 +115,7 @@ class BlendConfig:
                     raise ConfigError(f"agents config: blend_plan.{k} must be true or false")
                 kw[k] = raw[k]
         for k in ("max_candidates", "fields_per_candidate", "max_partners_per_lineage",
-                  "partner_alone_per_wave", "min_overlap_days", "min_mechanism_chars",
+                  "partner_alone_per_wave", "partner_alone_per_lineage", "min_overlap_days", "min_mechanism_chars",
                   "min_field_alphas", "family_items", "max_prompt_chars"):
             if k in raw:
                 v = raw[k]
@@ -353,8 +356,11 @@ def partner_candidates(parent: CandidateRecord, parent_result: ResultRecord | No
         for o in outcomes:
             c, r = o["candidate"], o["result"]
             if (c.dataset != ds or c.region != parent.region or c.delay != parent.delay
-                    or r is None or r.status != "complete" or r.sharpe is None
-                    or c.candidate_id.startswith(root)):
+                    or r is None or r.status != "complete" or r.sharpe is None):
+                continue
+            # this lineage's own partner tests count too (owner 2026-11-30: IND
+            # r02a92_001_c1_r2b tested insiders1 alone twice, its first test unseen)
+            if c.candidate_id.startswith(root) and c.lever != PARTNER_ALONE:
                 continue
             if c.lever == PARTNER_ALONE:
                 p.alone.append({"expression": c.expression, "sharpe": r.sharpe,
@@ -470,8 +476,16 @@ class BlendPlanner:
                    for o in outcomes if o["candidate"].candidate_id.startswith(root)
                    and o["candidate"].lever == BLEND_PLAN
                    and TAG.search(o["candidate"].hypothesis or "")}
+        alone_done = {o["candidate"].dataset for o in outcomes
+                      if o["candidate"].candidate_id.startswith(root)
+                      and o["candidate"].lever == PARTNER_ALONE}
         failed_alone = {" ".join(a["expression"].split()) for p in candidates for a in p.alone
                         if a["sharpe"] < self.config.min_partner_sharpe}
+        if (self.config.partner_alone_per_lineage - len(alone_done) <= 0
+                and not any(p.proven for p in candidates)):
+            plan.notes.append(f"blend plan: {len(alone_done)} partner-alone tests done in "
+                              f"this lineage and no proven partner; no model call")
+            return plan
         system = blend_plan_system(self.context, self.config)
         pairs = pairings(outcomes, parent.region, parent.delay, meta)
 
@@ -512,7 +526,8 @@ class BlendPlanner:
         plan.candidates = candidates
         plan.llm_calls += calls
         cands = {p.dataset: p for p in candidates}
-        alone_left = self.config.partner_alone_per_wave
+        alone_left = min(self.config.partner_alone_per_wave,
+                         max(0, self.config.partner_alone_per_lineage - len(alone_done)))
         new_partners = set()
         for kind, items in (("blend", reply.get("variants")),
                             ("alone", reply.get("partner_alone"))):
@@ -523,6 +538,10 @@ class BlendPlanner:
                     plan.dropped.append(why)
                     continue
                 if v.weight is None:
+                    if v.dataset in alone_done:
+                        plan.dropped.append(f"{v.dataset}: already tested alone in this "
+                                            f"lineage")
+                        continue
                     if alone_left <= 0:
                         plan.dropped.append(f"{v.dataset}: partner-alone tests per wave used")
                         continue

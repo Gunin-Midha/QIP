@@ -113,6 +113,7 @@ from .legs import DROP_LEVER, LEG_LEVER, RECIPE_LEVER, REWEIGHT_LEVER
 from . import siblings
 from .siblings import SIBLING_LEVER
 from .memory import MemoryStore
+from .pool import Pool
 from .prompts import repair_system, repair_user
 from .repair import Lever, Playbook
 from .research_loop import assign_lineage, lineage_members, lineage_root
@@ -379,8 +380,29 @@ UNIVERSE_ORDER_BY_REGION = {
 UNIVERSE_ORDER = UNIVERSE_ORDER_BY_REGION["USA"]
 
 
+COMBINE_LEVER = "combine_fixes"
+SETTING_KEYS = ("neutralization", "decay", "truncation", "universe")
+
+
+def _settings_change(before: CandidateRecord, after: CandidateRecord) -> dict:
+    return {k: getattr(after, k) for k in SETTING_KEYS if getattr(after, k) != getattr(before, k)}
+
+
+def _expr_changed(before: CandidateRecord, after: CandidateRecord) -> bool:
+    return normalize_expression(after.expression) != normalize_expression(before.expression)
+
+
 def _set_neutralization(c, step, spec, result=None):
     to = step.get("to")
+    if isinstance(to, list):
+        # the first target finer than the alpha's and allowed in its region
+        # (sub_universe: NONE -> SECTOR, the setting of both accepted IND blends)
+        for t in to:
+            try:
+                return _set_neutralization(c, {**step, "to": t}, spec, result)
+            except LeverNotApplicable:
+                continue
+        raise LeverNotApplicable(f"no neutralization in {to} is finer than {c.neutralization}")
     if to not in NEUTRALIZATION_ORDER:
         raise LeverNotApplicable(f"set_neutralization needs step.to in {list(NEUTRALIZATION_ORDER)}")
     if to not in neutralizations_for(c.region):
@@ -389,6 +411,9 @@ def _set_neutralization(c, step, spec, result=None):
         raise LeverNotApplicable(f"neutralization {c.neutralization} is not on the group scale")
     if NEUTRALIZATION_ORDER.index(c.neutralization) >= NEUTRALIZATION_ORDER.index(to):
         raise LeverNotApplicable(f"neutralization is already {c.neutralization} (target {to})")
+    if to != "MARKET" and legs.already_grouped(c.expression, to, spec):
+        raise LeverNotApplicable(f"every part is already ranked or neutralized by "
+                                 f"{to.lower()} in the expression; {to} would change nothing")
     return dataclasses.replace(c, neutralization=to)
 
 
@@ -1022,6 +1047,17 @@ class RepairAgent:
         options = [x for x in options if x not in parts_first]
         failing_all = failing_classes(decision, result) | {decision.failure_class}
         sign_first = any(r.startswith(SIGN_FIRST) for r in decision.reasons)
+        if not sign_first:
+            for child in self._combined(candidate, outcomes, size - len(out.children), out):
+                key = (child.expression, child.universe, child.decay, child.neutralization,
+                       child.truncation)
+                if key in seen or self.memory.has_result_for_hash(experiment_hash(child)):
+                    out.notes.append(f"{COMBINE_LEVER}: same experiment as another fix or "
+                                     f"one in memory")
+                    continue
+                seen.add(key)
+                out.children.append(dataclasses.replace(
+                    child, candidate_id=self._free_id(child.candidate_id, out.children)))
 
         def info_blocked(name: str) -> str | None:
             return feasibility.blocked(name, mechanical=False, decision=decision,
@@ -1097,6 +1133,82 @@ class RepairAgent:
                              "tried or did not apply")
         return out
 
+    def _combined(self, candidate: CandidateRecord, outcomes: list[dict], room: int,
+                  out: RepairOutcome) -> list[CandidateRecord]:
+        """Children that add an improving sibling's change to ``candidate`` (method: combine
+        fixes). Only when ``candidate`` itself got closer to accept than its parent and a
+        sibling (same parent) did too, and the two changes touch different things: one
+        changed only settings (neutralization, decay, truncation, universe), the other the
+        expression. IND 2026-11-30: from lead r02a92_001_c1_r2b, STATISTICAL alone took
+        robust-universe 0.77 -> 0.92 and breadth at weight 2 alone 0.77 -> 0.96; both
+        together 1.06 (Sharpe 2.66), passing. A breadth child's priority lever reached the
+        STATISTICAL child only one way round: breadth is not a playbook lever, and a breadth
+        tag tried by a sibling is never offered again."""
+        if room <= 0 or not candidate.parent_id:
+            return []
+        by_id = {o["candidate"].candidate_id: o for o in outcomes}
+        parent, own = by_id.get(candidate.parent_id), by_id.get(candidate.candidate_id)
+        if parent is None or own is None:
+            return []
+        pen = self.learning.unmeasured_failure_penalty
+        pdist = distance(parent["decision"], parent["result"], pen)
+        cdist = distance(own["decision"], own["result"], pen)
+        if pdist is None or cdist is None or cdist >= pdist:
+            return []
+        p = parent["candidate"]
+        mine = _settings_change(p, candidate)
+        mine_expr = _expr_changed(p, candidate)
+        closer = []
+        for o in outcomes:
+            s = o["candidate"]
+            if s.parent_id != p.candidate_id or s.candidate_id == candidate.candidate_id \
+                    or o["decision"] is None or o["decision"].decision not in ("repair",
+                                                                              "pending"):
+                continue
+            dist = distance(o["decision"], o["result"], pen)
+            if dist is not None and dist < pdist:
+                closer.append((dist, s.candidate_id, s))
+        kids = []
+        for _, _, s in sorted(closer):
+            if len(kids) >= room:
+                break
+            theirs, their_expr = _settings_change(p, s), _expr_changed(p, s)
+            if theirs and not their_expr:          # their settings onto our alpha (theirs
+                new = dataclasses.replace(candidate, **theirs)   # win: it is their change)
+            elif their_expr and not mine_expr and mine:   # our settings onto their alpha
+                new = dataclasses.replace(candidate, expression=s.expression,
+                                          **{k: v for k, v in theirs.items() if k not in mine})
+            else:
+                continue
+            if (not _settings_change(candidate, new) and not _expr_changed(candidate, new)) \
+                    or (not _settings_change(s, new) and not _expr_changed(s, new)):
+                continue                           # nothing new: our alpha or the sibling
+            child = self._child(candidate, new, COMBINE_LEVER)
+            if child is None:
+                out.notes.append(f"{COMBINE_LEVER}: with {s.candidate_id} gave an invalid "
+                                 f"candidate")
+                continue
+            child = dataclasses.replace(child, hypothesis=(
+                f"{candidate.hypothesis} [combine: + the change of {s.candidate_id} "
+                f"({s.lever}), which also got closer to accept]"))
+            kids.append(child)
+            out.notes.append(f"{COMBINE_LEVER}: + {s.lever} of {s.candidate_id}")
+        return kids
+
+    def _pooled_fields(self, region: str, by_id: Mapping[str, dict]) -> set[str]:
+        """Fields read by the active pool alphas (submitted ones, under ``pool_admits:
+        submitted``) of ``region``."""
+        out: set[str] = set()
+        for i in Pool(self.memory).alpha_ids():
+            o = by_id.get(i)
+            if o is None or o["candidate"].region != region:
+                continue
+            try:
+                out |= set(analyze(o["candidate"].expression, self.spec).fields_used)
+            except FastExprError:
+                continue
+        return out
+
     def _breadth_blends(self, c: CandidateRecord, decision: DecisionRecord,
                         result: ResultRecord | None, outcomes: list[dict], room: int,
                         out: RepairOutcome) -> list[CandidateRecord]:
@@ -1135,7 +1247,8 @@ class RepairAgent:
         accepted = [o["candidate"].expression for o in outcomes
                     if o["decision"] is not None and o["decision"].decision == "accept"]
         plan = breadth.variants(fams, own, cfg, proven=breadth.accepted_datasets(fams, accepted),
-                                tried=breadth.tried_tags(k.hypothesis for k in lineage))
+                                tried=breadth.tried_tags(k.hypothesis for k in lineage),
+                                pooled=self._pooled_fields(c.region, by_id))
         if not plan:
             out.notes.append("breadth blend: no revision families in another dataset of "
                              "this market")
@@ -1459,7 +1572,8 @@ class RepairAgent:
             weight = blend_weight(lever.step, result)
             out.notes.append(f"{lever.name}: partner weight {weight}")
             try:
-                expr = build_blend(c.expression, expr.strip(), self.spec, weight=weight)
+                expr = build_blend(c.expression, expr.strip(), self.spec,
+                                   weight=weight)
             except FastExprError as exc:
                 raise LeverNotApplicable(f"cannot build the blend: {exc}") from exc
             return dataclasses.replace(c, expression=expr,
@@ -1761,7 +1875,8 @@ class RepairAgent:
                 continue
             weight = blend_weight(step, result)
             try:
-                expr = build_blend(c.expression, rec["partner"], self.spec, weight=weight)
+                expr = build_blend(c.expression, rec["partner"], self.spec,
+                                   weight=weight)
             except (FastExprError, LeverNotApplicable) as exc:
                 out.notes.append(f"{RECIPE_LEVER}: cannot blend {rec['candidate_id']}'s "
                                  f"partner: {exc}")

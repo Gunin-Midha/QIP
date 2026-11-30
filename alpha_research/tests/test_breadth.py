@@ -264,3 +264,17 @@ def test_no_heavier_weight_when_an_item_is_heavily_used():
     heavy = {"analyst44": [fam("eps_a", 20), fam("sales_b", 30),
                            fam("pretaxprofit_c", cfg.heavy_item_alphas)]}
     assert [w for _, _, w in variants(heavy, set(), cfg)] == [1.0]
+
+
+def test_items_a_submitted_alpha_reads_come_last():
+    # IND 2026-11-30: a blend on the breadth items of submitted 0mGQYvJ1 correlated 0.71
+    from alpha_research.breadth import BreadthConfig, Family, variants
+    cfg = BreadthConfig(enabled=True, weights=(1.0,), min_items=2, items_per_variant=2)
+    def fam(item, usage):
+        return Family(dataset="analyst44", item=item, up=f"{item}_up", down=f"{item}_dn",
+                      count=None, usage=usage, coverage=1.0, vector=False, category="analyst")
+    fams = {"analyst44": [fam("eps_a", 20), fam("sales_b", 30), fam("ebit_c", 40)]}
+    first = variants(fams, set(), cfg)[0][1]
+    assert [x.item for x in first] == ["eps_a", "sales_b"]
+    first = variants(fams, set(), cfg, pooled={"eps_a_up"})[0][1]
+    assert [x.item for x in first] == ["sales_b", "ebit_c"]

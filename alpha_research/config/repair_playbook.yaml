@@ -120,10 +120,11 @@ concentration:
 self_correlation:
   - lever: orthogonalize_against_pool
     step: {}
+  - lever: neutralize_statistical   # strip what our alphas have in common with the market's factors.
+    step: {}                        # IND 2026-11-30: the same breadth blend correlated 0.71 with
+                                    # submitted 0mGQYvJ1 under SECTOR, 0.57 under STATISTICAL
   - lever: set_neutralization
     step: {to: SUBINDUSTRY}
-  - lever: neutralize_statistical   # strip what our alphas have in common with the market's factors
-    step: {}
   - lever: neutralize_crowding
     step: {}
   - lever: lengthen_ts_window       # a different horizon of the same idea
@@ -168,6 +169,19 @@ sub_universe:                       # the alpha must also work on the larger, li
                                     # n-day return it weighs names alike (IND 2026-11-23)
   - lever: combo:relative_price_change+size_tilt   # the sound signal, tilted to the bigger
     step: {}                        # names the robust/sub-universe checks measure
+  # 2026-11-30 (owner, IND r02a92_001_c1_r2b: robust-universe 0.77 vs 1.0 at Sharpe 2.24,
+  # neutralization NONE): over every robust-universe repair in memory a neutralization
+  # raised BRAIN's robust-universe Sharpe in 6 of 8 (median +0.25); both accepted IND blends
+  # run SECTOR. Rescue of that alpha (2026-11-30): STATISTICAL 0.77 -> 0.92 at the same
+  # Sharpe 2.24 although its risk-neutralized Sharpe was 1.21 (so no risk-neutralized
+  # support rule); SECTOR changed nothing (its parts were already group_rank(.., sector):
+  # set_neutralization now skips such a target) and INDUSTRY 0.75. STATISTICAL first.
+  - lever: neutralize_statistical
+    step: {}
+  - lever: set_neutralization
+    step: {to: [SECTOR, INDUSTRY, SUBINDUSTRY]}
+  - lever: neutralize_slow_and_fast
+    step: {}
   - lever: backfill_fields
     step: {lookback: 63}
   - lever: rank_transform

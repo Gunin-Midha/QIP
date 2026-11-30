@@ -269,9 +269,13 @@ def accepted_datasets(fams: Mapping[str, list[Family]],
 
 def variants(fams: Mapping[str, list[Family]], own: set, config: BreadthConfig, *,
              proven: set[str] = frozenset(), tried: set[str] = frozenset(),
+             pooled: set[str] = frozenset(),
              limit: int | None = None) -> list[tuple[str, list[Family], float]]:
     """(dataset, items, weight) in try order (method step 3); ``tried`` holds tags already
-    used along the lineage."""
+    used along the lineage. Items whose up or down field is in ``pooled`` (read by a
+    submitted pool alpha of the market) come after the others: IND 2026-11-30, a blend on
+    the same EPS GAAP / ROE / pre-tax breadth as submitted 0mGQYvJ1 had daily-PnL
+    correlation 0.71 with it (0.61 at weight 1), over BRAIN's 0.7 self-correlation limit."""
     ok = {ds: fs for ds, fs in fams.items()
           if ds not in own and len(fs) >= config.min_items
           and (fs[0].category not in config.exclude_categories)}
@@ -281,7 +285,7 @@ def variants(fams: Mapping[str, list[Family]], own: set, config: BreadthConfig, 
     out = []
     for ds in order:
         fs, roots = [], set()
-        for x in ok[ds]:   # one horizon per item: the first (least used) in order; never
+        for x in sorted(ok[ds], key=lambda f: f.up in pooled or f.down in pooled):   # one horizon per item: the first (least used) in order; never
             # an ``avoid_items`` item (net debt, book value, dividends, NAV, FFO)
             if item_root(x.item) not in roots and _item_class(x.item, config) < 2:
                 roots.add(item_root(x.item))

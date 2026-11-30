@@ -65,6 +65,9 @@ RATE_LIMIT_RETRIES = 3
 UNSTATED_RATE_LIMIT_WAIT_SECONDS = 20.0
 SERVER_ERROR_STATUSES = (500, 502, 503, 504)
 SERVER_ERROR_WAITS_SECONDS = (10.0, 30.0, 60.0)   # one retry after each wait
+# a server error still there after those retries pauses the model this long (ServerBusy)
+# instead of taking it out for the run (Gemini's "high demand" 503, run rs20261130074705)
+SERVER_BUSY_PAUSE_SECONDS = 600.0
 # host -> (chat-completions URL, key environment variable). The default host serves
 # plain "<maker>/<model>" ids; other hosts are named as a "<host>:" prefix on the id.
 HOSTS = {
@@ -217,6 +220,13 @@ class RateLimited(CallFailed):
         self.model, self.reason, self.wait = model, reason, wait
 
 
+class ServerBusy(RateLimited):
+    """A temporary server error (HTTP 5xx, e.g. Gemini's 503 "high demand") still there
+    after the SERVER_ERROR_WAITS_SECONDS retries. The model is paused for
+    SERVER_BUSY_PAUSE_SECONDS, not down for the run; the research loop downs it after a few
+    such pauses in a row (research.SERVER_BUSY_DOWN)."""
+
+
 _TOO_LARGE_RE = re.compile(r"Limit (\d+), Requested (\d+)")
 
 
@@ -238,7 +248,11 @@ def too_large(model: str, status: int, msg: str | None) -> RequestTooLarge | Non
 
 
 def _rate_limited(model: str, status: int, data, raw: bytes, msg: str | None):
-    """A RateLimited for a 429 that states its wait, else None."""
+    """A RateLimited for a 429 that states its wait, a ServerBusy for a server error left
+    after the retries, else None."""
+    if status in SERVER_ERROR_STATUSES:
+        return ServerBusy(model, f"model call failed: HTTP {status}: {msg or 'no message'}",
+                          SERVER_BUSY_PAUSE_SECONDS)
     if status != 429:
         return None
     wait = rate_limit_wait(data, raw)

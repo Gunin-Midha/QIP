@@ -414,6 +414,106 @@ def part_weakness(rows: list[dict], *, sub_mode: bool, limit_share: float | None
     return weak, why
 
 
+# ---------------------------------------------------------------------------
+# evidence: which datasets carry an alpha's signal
+# ---------------------------------------------------------------------------
+
+def _tilt_shape(node, env: dict) -> bool:
+    """``c + rank(x)`` / ``c + group_rank(x, g)`` (c a positive constant): a factor that
+    tilts the signal's weights toward high x but never changes its sign, whatever x is."""
+    node = _resolve(node, env)
+    if not (isinstance(node, Binary) and node.op == "+"):
+        return False
+    for a, b in ((node.left, node.right), (node.right, node.left)):
+        b = _resolve(b, env)
+        if isinstance(a, Num) and isinstance(b, Call) and b.name in WRAPPERS:
+            return True
+    return False
+
+
+def signal_fields(expression: str, spec) -> set[str] | None:
+    """Fields that carry the alpha's signal: every field of the final value except those
+    only inside a tilt factor (a base-field size/liquidity factor, or ``c + rank(x)``); None
+    when the expression does not parse. Group names are left out."""
+    try:
+        stmts = parse(expression)
+    except FastExprError:
+        return None
+    head, final = stmts[:-1], stmts[-1]
+    env = {s.name: s.value for s in head if isinstance(s, Assign)}
+    _, node = _strip(final, env)
+    factors: list = []
+    _factors(node, env, factors)
+    core = [f for f in factors
+            if not (_is_tilt(f, env, spec.base_fields) or _tilt_shape(f, env))]
+    out: set = set()
+    for f in (core or factors):
+        out |= _all_fields(f, env)
+    return out - set(spec.groups)
+
+
+def evidence_datasets(candidate, spec, meta: Mapping) -> set[str]:
+    """Datasets an alpha's result is evidence for (owner 2026-11-30): those of its signal
+    fields (``signal_fields``), base fields counting only when no other field carries the
+    signal. Why: the ASI VWAP-gap alpha (price/volume) x (0.25 + rank(current assets)) was
+    labelled fundamental23, so the Arm Designer's exploit arm and the Director's evidence
+    floor sent ~21 slots of run rs20261130074705 to fundamental23, whose own alphas average
+    |Sharpe| 0.53. Falls back to the candidate's own label."""
+    own = {candidate.dataset} if candidate.dataset else set()
+    fields = signal_fields(candidate.expression, spec)
+    if not fields or not meta:
+        return own
+    ds = _datasets(fields, meta, spec)
+    if not ds:
+        ds = {(meta.get(f) or {}).get("dataset") for f in fields} - {None}
+    return ds or own
+
+
 __all__ = ["LEG_LEVER", "REWEIGHT_LEVER", "RECIPE_LEVER", "DROP_LEVER", "blend_partner",
-           "part_weakness", "split_legs", "part_results",
+           "part_weakness", "split_legs", "signal_fields", "evidence_datasets", "part_results",
            "part_lines", "recipes", "recipe_lines", "recipe_from", "tried_partner_texts"]
+
+
+# group operators that leave every group's values centred or ranked inside the group
+GROUP_RELATIVE = ("group_rank", "group_neutralize", "group_zscore", "group_scale")
+
+
+def _unwrap_fill(node, env: dict):
+    """x for if_else(is_nan(x), c, x) (a NaN fill around a part, as build_blend writes)."""
+    for _ in range(10):
+        node = _resolve(node, env)
+        if isinstance(node, Call) and node.name == "if_else" and len(node.args) == 3 \
+                and _is_const(node.args[1]):
+            node = node.args[2]
+        else:
+            return node
+    return node
+
+
+def _group_relative(node, env: dict, group: str) -> bool:
+    node = _unwrap_fill(node, env)
+    if not (isinstance(node, Call) and node.name in GROUP_RELATIVE):
+        return False
+    g = dict(node.kwargs).get("group")
+    if g is None and len(node.args) >= 2:
+        g = node.args[1]
+    g = _resolve(g, env) if g is not None else None
+    return isinstance(g, Name) and g.name.lower() == group.lower()
+
+
+def already_grouped(expression: str, group: str, spec) -> bool:
+    """True when every part of the alpha (a sum of parts, constant weights and signs dropped,
+    NaN fills seen through; or the whole alpha) is a group_rank / group_neutralize /
+    group_zscore / group_scale over ``group``. Neutralizing such an alpha by ``group`` changes
+    nothing: IND r02a92_001_c1_r2b (two parts, each group_rank(..., sector)) gave the same
+    Sharpe, fitness and robust-universe Sharpe under NONE and SECTOR (2026-11-30). A tilt
+    factor (x rank(adv20)) makes this False: the product is no longer centred in the group."""
+    try:
+        stmts = parse(expression)
+    except FastExprError:
+        return False
+    head, final = stmts[:-1], stmts[-1]
+    env = {s.name: s.value for s in head if isinstance(s, Assign)}
+    terms: list = []
+    _terms(final, env, 1, terms)
+    return bool(terms) and all(_group_relative(t, env, group) for _, t in terms)

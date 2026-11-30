@@ -1465,3 +1465,40 @@ Fixes:
    `blend_plan.max_prompt_chars` 14,000 (lowest-ranked partner datasets cut; halved when no
    model takes it); Strategy budget 12,000 (was 15,000; the run's largest Qwen request was
    7,474 tokens). `tests/test_run_20261128_fixes.py`; 1104 tests pass.
+
+
+## Run rs20261130074705 and the fixes after it (2026-11-30)
+
+Run (plan v5, ASI/IND/GBR) by round 3: 31 simulations, no accept, 1 pending, 10 repair, 20
+reject. Best: GBR `rs20261126082238r02a201_001_r1g` (recipe blend of model38 value + analyst48
+with the analyst7 breadth partner of the submitted GBR `w1`): Sharpe 2.29, fitness 2.13, every
+year positive, sub-universe exactly at its limit (1.09 / 1.09), PROD/SELF_CORRELATION pending;
+own lineage, but the same recipe as `w1` (daily PnL correlation 0.61; 0.28 with `blxNXKQp`).
+
+What went wrong and the fixes:
+1. **Evidence on the wrong dataset.** The Arm Designer's exploit arm and the Director's evidence
+   floor credited the ASI VWAP-gap alpha (price/volume, Sharpe 2.56-3.5) to fundamental23,
+   because its only fundamental field sits in a `(0.25 + group_rank(current assets))` tilt.
+   fundamental23 got ~21 of ~27 new-alpha slots in rounds 2-3; its own alphas average |Sharpe|
+   0.53 (20 in memory). Now `legs.evidence_datasets` credits the datasets of the signal parts
+   (tilts left out), used by `arm_designer` scores and dead datasets and by the evidence floor.
+2. **Region split counted repairs.** GBR and IND repair simulations counted as their regions'
+   turns, so new alphas went to ASI (slowest market). New-alpha slots are now split by
+   simulations before the run plus this run's new alphas.
+3. **Partner-alone loop.** The IND lead's waves were one partner-alone test each, three times
+   (insiders1 twice: the planner did not see the lineage's own test). Now at most
+   `partner_alone_per_lineage` (2), each dataset once, the lineage's own tests are evidence.
+4. **Gemini 503 "high demand"** took the model out for the run; a 5xx left after the retries
+   now pauses it 10 minutes, down after 3 such pauses in a row.
+
+IND robust-universe fix (lead `rs20261114135300r02a92_001_c1_r2b`: analyst4 EPS dispersion,
+short, + analyst44 breadth; Sharpe 2.24, fitness 2.20, fails only LOW_ROBUST_UNIVERSE_SHARPE
+0.77 vs 1.0; neutralization NONE; risk-neutralized 1.21). Two causes: the sub_universe
+playbook had no neutralization lever, though over memory a neutralization raised robust-
+universe Sharpe in 6 of 8 repairs (median +0.25) and both accepted IND blends run SECTOR; and
+the breadth partner was blended onto a base measured alone at Sharpe -1.05 as it was. Now:
+`set_neutralization` (first finer of SECTOR/INDUSTRY/SUBINDUSTRY), `neutralize_slow_and_fast`
+and `neutralize_statistical` in `sub_universe` (factor ones only when risk-neutralized Sharpe
+>= 0.9 x bar, `feasibility.blocked` rule e), and blends are built on the flipped base when the
+base's own Sharpe is negative and flips mirror. Hand test: `candidates/rescue_20261130_ind.json`.
+`tests/test_run_20261130_fixes.py`; 1117 tests pass.
