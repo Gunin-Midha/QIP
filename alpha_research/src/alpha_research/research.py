@@ -343,6 +343,7 @@ class AgentsConfig:
     repair: RepairLearningConfig = field(default_factory=RepairLearningConfig)
     sparse: SparseFieldRule | None = None     # critic.sparse_fields; None = rule off
     price_categories: tuple[str, ...] = ()    # critic.price_volume_categories; () = advisory off
+    min_decay: dict = field(default_factory=dict)  # critic.min_decay: region -> decay; {} = off
     lessons: LessonsConfig = field(default_factory=lambda: LessonsConfig(after_every_batch=False))
 
     def used_models(self) -> list[str]:
@@ -444,13 +445,15 @@ def models_config_from_dict(sec) -> ModelsConfig:
         raise ConfigError("agents config: models.max_output must map model ids to "
                           "integers >= 256")
     pace = sec.get("pace") or {}
-    keys = {"calls_per_minute", "tokens_per_minute", "output_tokens_per_minute"}
+    keys = {"calls_per_minute", "tokens_per_minute", "input_tokens_per_minute",
+            "output_tokens_per_minute"}
     if not isinstance(pace, dict) or not all(
             isinstance(m, str) and isinstance(v, dict) and v and set(v) <= keys
             and all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in v.values())
             for m, v in pace.items()):
         raise ConfigError("agents config: models.pace must map model ids to "
-                          "{calls_per_minute, tokens_per_minute, output_tokens_per_minute} "
+                          "{calls_per_minute, tokens_per_minute, input_tokens_per_minute, "
+                          "output_tokens_per_minute} "
                           "positive integers")
     pick = sec.get("critic_pick", "balanced")
     if pick not in ("balanced", "first"):
@@ -523,6 +526,7 @@ def agents_config_from_dict(raw) -> AgentsConfig:
         recheck_every_rounds=(_pos_int(secs["repair"], "repair", "recheck_every_rounds", lo=0)
                               if "recheck_every_rounds" in secs["repair"] else 0),
         price_categories=_categories(secs["critic"], "price_volume_categories"),
+        min_decay=_min_decay(secs["critic"]),
         lessons=LessonsConfig.from_dict(raw.get("lessons")),
     )
 
@@ -532,6 +536,15 @@ def _categories(sec: dict, key: str) -> tuple[str, ...]:
     if not isinstance(raw, list) or not all(isinstance(c, str) and c for c in raw):
         raise ConfigError(f"agents config: critic.{key} must be a list of category names")
     return tuple(raw)
+
+
+def _min_decay(sec: dict) -> dict:
+    raw = sec.get("min_decay") or {}
+    if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            for k, v in raw.items()):
+        raise ConfigError("agents config: critic.min_decay must map region -> decay (integer >= 0)")
+    return dict(raw)
 
 
 def _sparse_rule(sec: dict) -> SparseFieldRule | None:
@@ -859,7 +872,7 @@ class ResearchRun:
                                    markets=mtyped, limits=limits, max_output=mo, context=ctx,
                                    sparse=sparse,
                                    sparse_lookback=rule.lookback if rule else 20,
-                                   price_fields=price)
+                                   price_fields=price, min_decay=agents.min_decay)
                         for cm in critic_models}
         self.judge = DebateJudge(llm=self.fallback(m.debate) if agents.debate_model else None,
                                  max_output=mo, context=ctx)

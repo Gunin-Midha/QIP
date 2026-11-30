@@ -140,6 +140,14 @@ class RepairPolicy:
     # SHORT_RESTRICTED_REGIONS, CHN), one simulation per negative near miss, to measure
     # whether the opposite alpha mirrors there. False = BRAIN's guide (no flips).
     flip_short_restricted: bool = False
+    # region -> annual return lost per unit of daily turnover in each orientation, where a
+    # flip does not mirror (evaluator.flip_estimate; CHN 0.22 from four flips, 2026-11-28).
+    # A negative alpha there goes to a flip when the estimated flip is a near miss.
+    flip_cost: dict = field(default_factory=dict)
+
+    def cost_of_flip(self, region: str) -> float | None:
+        """``flip_cost`` for ``region`` where a flip does not mirror, else None."""
+        return None if self.sign_mirrors(region) else self.flip_cost.get(region)
 
     def sign_mirrors(self, region: str) -> bool:
         """Treat a negative alpha in ``region`` as its flip (near miss by |value|,
@@ -375,6 +383,14 @@ def config_from_dict(raw: Any, source: str = "<dict>") -> Config:
     flip_sr = rp.get("flip_short_restricted", False)
     if not isinstance(flip_sr, bool):
         raise ConfigError("repair.flip_short_restricted must be true or false")
+    fc = rp.get("flip_cost") or {}
+    if not isinstance(fc, dict):
+        raise ConfigError("repair.flip_cost must map region -> cost")
+    flip_cost = {}
+    for region in fc:
+        v = _num(fc, "repair.flip_cost", region, lo=0.0)
+        if v is not None:
+            flip_cost[region] = v
 
     # optional section: per-region (or region/delay) gate overrides
     rg = raw.get("regions") or {}
@@ -391,7 +407,7 @@ def config_from_dict(raw: Any, source: str = "<dict>") -> Config:
                         for k, (lo, hi) in REGION_GATE_KEYS.items() if k in over}
 
     return Config(gates, risk, diversity, auditor, holdout, simulator, source=source,
-                  repair=RepairPolicy(near_miss, rn_gap, flip_sr), regions=regions)
+                  repair=RepairPolicy(near_miss, rn_gap, flip_sr, flip_cost), regions=regions)
 
 
 POOL_ADMITS = ("accept", "submitted")

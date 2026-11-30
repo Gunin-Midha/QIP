@@ -26,6 +26,12 @@ critic:
   # rescues 2026-11-15: PROD_CORRELATION 0.70-0.76 however reshaped, 0.645 once blended 1:1
   # with analyst revisions). Builder default 2026-11-15. Empty list = advisory off.
   price_volume_categories: [pv]
+  # A fresh alpha in these regions with a smaller decay is revised to this decay (rule
+  # revision <id>_c1). CHN 2026-11-28: 43 new alphas, median Sharpe -0.33 below 15%
+  # turnover, -0.58 at 15-40%, -1.66 above 40%; flips fit a cost of about 0.22 of annual
+  # return per unit of daily turnover. Empty = off.
+  min_decay:
+    CHN: 10
 
 # Lesson Writer (lessons.py): after every research run and every `cli run` batch, evidence
 # from all of memory (what each change did to each BRAIN check, production correlation by
@@ -77,6 +83,10 @@ blend_plan:
   review: true
   min_field_alphas: 5               # fields/datasets read by fewer BRAIN alphas: listed last, no usage bonus
   family_items: 3                   # revision families listed first per partner dataset
+  # planning request (instructions + data) at most this many characters, lowest-ranked
+  # partner datasets cut first; a request no model takes is retried with half of them
+  # (2026-11-28: Qwen's free plan takes about 7,000 input tokens, ~21,000 characters)
+  max_prompt_chars: 14000
 # Breadth blends (breadth.py, owner 2026-11-27): five of our seven accepts were the near miss
 # blended with analyst net revision breadth ((up - down) / count, a few less-used items),
 # all made by hand; the pipeline never wrote one. A lead within max_distance of accept that
@@ -245,7 +255,9 @@ strategy:
   # request was refused by gpt-oss (8,000 tokens a minute) and Qwen (7,000) and, before the
   # fix that keeps a model up after a too-large request, took both down for the run. 15,000
   # characters is ~6,000 tokens at 2.5 characters a token (field-heavy text). null = no cut.
-  max_prompt_chars: 15000
+  # 2026-11-28: 12,000 (was 15,000): run rs20261128135258 saw a 7,474-token request on
+  # Qwen (3.02 characters a token measured), above its 7,000 input tokens a minute
+  max_prompt_chars: 12000
 
 director:
   floor_share: 0.2                 # spec 13.1 default: share of each round reserved as floor slots
@@ -358,7 +370,10 @@ models:
   # once at twice the cap and takes the model out only after 3 in a row.
   pace:
     groq:gpt-oss-120b: {calls_per_minute: 30, tokens_per_minute: 8000}
-    groq:qwen/qwen3.8-27b: {calls_per_minute: 30, tokens_per_minute: 7000}
+    # Qwen: Groq counts its 7,000 a minute on input tokens only (413 "ITPM", 2026-11-25) and
+    # caps output at 1,000 a minute (429 "OTPM", run rs20261127153052)
+    groq:qwen/qwen3.8-27b: {calls_per_minute: 30, input_tokens_per_minute: 7000,
+                            output_tokens_per_minute: 1000}
     gemini-3.6-flash: {calls_per_minute: 10}
     nvidia/nemotron-3.5-lightning:free: {calls_per_minute: 20}
     baidu/ernie-5.5-flash-preview:free: {calls_per_minute: 20}

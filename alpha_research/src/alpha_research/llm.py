@@ -599,8 +599,14 @@ class RequestFitClient:
 
     def __init__(self, inner: LLMClient, tokens_per_minute: int | None, *,
                  chars_per_token: float = 3.3, margin: int = 200, min_output: int = 1024,
-                 min_measure: int = 500, output_tokens_per_minute: int | None = None):
+                 min_measure: int = 500, output_tokens_per_minute: int | None = None,
+                 input_only: bool = False):
         self.inner = inner
+        # the limit counts the prompt only (Groq's ITPM): the output cap is not fitted into
+        # it and does not count when deciding a prompt is too large (run rs20261128135258:
+        # Qwen refused 14 prompts that its 7,000 input tokens would have taken, because
+        # 1,024 output tokens were reserved inside them). Learned from a 413 that says so.
+        self.input_only = input_only
         self.model = inner.model
         self.provider = getattr(inner, "provider", provider_of(inner.model))
         self.tokens_per_minute = tokens_per_minute
@@ -622,7 +628,7 @@ class RequestFitClient:
 
     def fit(self, system: str, user: str, max_output: int) -> int:
         cap = max_output
-        if self.tokens_per_minute is not None:
+        if self.tokens_per_minute is not None and not self.input_only:
             room = self.tokens_per_minute - self.estimate(system, user) - self.margin
             cap = max(min(max_output, room), min(max_output, self.min_output))
         if self.output_limit is not None:
@@ -640,7 +646,8 @@ class RequestFitClient:
         chars = len(system) + len(user)
         cap = self.fit(system, user, max_output)
         if self.measured is not None and self.tokens_per_minute is not None:
-            need = self.estimate(system, user) + min(max_output, self.min_output) + self.margin
+            need = self.estimate(system, user) + self.margin + (
+                0 if self.input_only else min(max_output, self.min_output))
             if need > self.tokens_per_minute:
                 self.refused += 1
                 raise RequestTooLarge(self.model, f"prompt about {self.estimate(system, user)} "
@@ -672,6 +679,8 @@ class RequestFitClient:
                 raise
             prompt = exc.requested if exc.input_only else exc.requested - cap
             self._measure(chars, prompt)
+            if exc.input_only:
+                self.input_only = True
             room = (exc.limit or self.tokens_per_minute) - prompt - self.margin
             if exc.input_only or room < min(max_output, self.min_output) or room >= cap:
                 raise
@@ -693,7 +702,7 @@ class RequestFitClient:
         return reply
 
     def stats(self) -> dict:
-        return {"tokens_per_minute": self.tokens_per_minute,
+        return {"tokens_per_minute": self.tokens_per_minute, "input_only": self.input_only,
                 "output_limit": self.output_limit,
                 "chars_per_token": None if self.measured is None else round(self.measured, 2),
                 "max_prompt_tokens": self.max_prompt_tokens, "refused": self.refused}
@@ -778,15 +787,19 @@ def make_real_client(model: str, max_output: int | None = None,
     call's output cap, ``pace`` ({calls_per_minute, tokens_per_minute}) paces its calls.
     Kept here so no other module has to name a provider."""
     client = _real_client(model)
-    if pace and (pace.get("tokens_per_minute") or pace.get("output_tokens_per_minute")):
-        # innermost: no wrapper may raise the cap again
-        client = RequestFitClient(client, pace.get("tokens_per_minute"),
-                                  output_tokens_per_minute=pace.get("output_tokens_per_minute"))
+    inputs = (pace or {}).get("input_tokens_per_minute")
+    if pace and (pace.get("tokens_per_minute") or inputs
+                 or pace.get("output_tokens_per_minute")):
+        # innermost: no wrapper may raise the cap again. input_tokens_per_minute: a limit on
+        # the prompt alone (Groq's ITPM for Qwen), the output cap is not counted in it
+        client = RequestFitClient(client, inputs or pace.get("tokens_per_minute"),
+                                  output_tokens_per_minute=pace.get("output_tokens_per_minute"),
+                                  input_only=bool(inputs))
     if max_output:
         client = OutputCapClient(client, max_output)
     if pace:
         client = PacedClient(client, pace.get("calls_per_minute"),
-                             pace.get("tokens_per_minute"),
+                             pace.get("tokens_per_minute") or inputs,
                              output_tokens_per_minute=pace.get("output_tokens_per_minute"))
     return client
 

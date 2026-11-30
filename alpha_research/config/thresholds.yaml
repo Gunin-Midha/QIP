@@ -130,6 +130,12 @@ repair:
   # 2026-11-28: measured, CHN flips do not mirror (hand_20261128_chn_flip_*): -5.23 -> +0.47,
   # -3.39 -> +0.07, -2.23 -> +0.96 (decay 10: +0.39); back to BRAIN's guide.
   flip_short_restricted: false
+  # 2026-11-28: the same four CHN flips fit one cost model: flipped return = -return -
+  # 2 x cost x turnover (cost 0.21-0.26 per unit of daily turnover per orientation). A
+  # negative CHN alpha whose estimated flip is a near miss on every failing class goes to
+  # repair / sharpe (sign first, flip alone); low-turnover negatives benefit most.
+  flip_cost:
+    CHN: 0.22
 
 # Simulator
 simulator:

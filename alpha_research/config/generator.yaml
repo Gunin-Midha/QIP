@@ -1,7 +1,7 @@
 # Alpha Generator settings (Phase 3). Technical limits have values. Policy limits are
 # null (= not configured, the check is skipped) until the owner decides (OQ-11).
 generator:
-  prompt_version: gen-v18      # written to CandidateRecord.prompt_version; bump when prompts change
+  prompt_version: gen-v19      # written to CandidateRecord.prompt_version; bump when prompts change
   max_repair_rounds: 1         # times rejected expressions are sent back to the model for a fix
   max_paper_chars: 120000      # longer papers are cut to this many characters (null = no cut)
   max_hypotheses_per_paper: 5  # hypotheses extracted from one paper
@@ -95,15 +95,18 @@ generator:
   # themselves come from the market line of the prompt, never typed here.
   region_lessons:
     CHN: >-
-      China (BRAIN's region guide): trading costs are high, so BRAIN asks for more Sharpe
-      and returns here than in other regions (the bar is in the market line): prefer slower
-      signals with low turnover and strong returns. Short selling is allowed only for
-      eligible blue-chip stocks, so the opposite of an alpha does not mirror its
-      performance: take the direction from the mechanism, never from flipping a weak
-      result. Daily price limits (5-10% by stock type) stop large moves, so a price change
-      measured over a day that hit the limit understates the move. Keep the Sharpe and
-      returns on BRAIN's robust universe close to the full universe's, and judge whether
-      the idea is new by its risk-handled (SLOW_AND_FAST) result.
+      China: trading costs are high (BRAIN's bar is in the market line). Our CHN alphas
+      lost about 0.22 of annual return per unit of daily turnover: median Sharpe -0.33
+      below 15% turnover, -0.58 at 15-40%, -1.66 above 40% (43 new alphas to 2026-11-28),
+      so keep turnover under about 15% (decay 10+, windows of 20+ days). 33 of those 43 had
+      negative Sharpe: ranking retail buying, retail portfolio gains, a z-score or short
+      change of retail flow, or recent price strength as a buy signal all lost. Every CHN
+      alpha that passed is contrarian: minus the industry rank of the 5-day mean of retail
+      net buyers, plus analyst revision breadth. Write the direction so the alpha sells
+      what retail investors chase. Short selling is limited to blue chips, so a flipped
+      alpha keeps the costs: a negative result is not a positive one turned round. Daily
+      price limits (5-10%) cap one-day moves. Keep the robust-universe Sharpe close to the
+      full universe's.
   category_lessons:
     all: >-
       When you combine parts, keep their speeds alike or smooth the fast part first: each

@@ -154,10 +154,10 @@ def test_strategy_prompt_is_cut_to_its_cap(monkeypatch):
 
     monkeypatch.setattr(strategy, "summarize", lambda outcomes, **kw: _summary(200))
     evo = StrategyEvolution(StrategyConfig(max_prompt_chars=9000), llm=Model(),
-                            context="ctx").evolve([], "gen-v18")
+                            context="ctx").evolve([], "gen-v19")
     assert seen["size"] <= 9000
     assert any("records trimmed" in n for n in evo.notes)
-    uncut = StrategyEvolution(StrategyConfig(), llm=Model(), context="ctx").evolve([], "gen-v18")
+    uncut = StrategyEvolution(StrategyConfig(), llm=Model(), context="ctx").evolve([], "gen-v19")
     assert seen["size"] > 9000 and not any("trimmed" in n for n in uncut.notes)
 
 
@@ -166,7 +166,7 @@ def test_strategy_config_reads_max_prompt_chars(tmp_path):
     from pathlib import Path
     from alpha_research.research import load_agents_config
     root = Path(__file__).resolve().parents[1]
-    assert load_agents_config(root / "config" / "agents.yaml").strategy.max_prompt_chars == 15000
+    assert load_agents_config(root / "config" / "agents.yaml").strategy.max_prompt_chars == 12000
     raw = yaml.safe_load((root / "config" / "agents.yaml").read_text())
     raw["strategy"]["max_prompt_chars"] = None
     p = tmp_path / "a.yaml"

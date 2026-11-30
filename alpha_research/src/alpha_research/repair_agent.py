@@ -98,7 +98,7 @@ from typing import Collection, Mapping
 from . import blend_planner
 from . import breadth
 from . import feasibility
-from .evaluator import FACTOR_FIRST, SIGN_FIRST
+from .evaluator import COST_FLIP, FACTOR_FIRST, SIGN_FIRST
 from .fastexpr import (Assign, Binary, Call, ComplexityLimits, FastExprError, FastExprSpec,
                        Name, Num, Unary, analyze, catalog, catalog_for, parse, render)
 from .generator import (GenerationError, ask_json, crowded_fields, dataset_category, field_role,
@@ -1393,7 +1393,9 @@ class RepairAgent:
         fn = MECHANICAL.get(lever.name)
         if fn is not None:
             step = lever.step
-            if lever.name == "flip_sign" and self.flip_restricted:
+            if lever.name == "flip_sign" and (self.flip_restricted or any(
+                    COST_FLIP in r for r in (getattr(decision, "reasons", None) or []))):
+                # a flip worth its trading costs (evaluator.flip_estimate)
                 step = {**(step or {}), "allow_restricted": True}
             return fn(c, step, self.spec, result)
         if lever.name == RECIPE_LEVER:

@@ -1425,3 +1425,43 @@ failures in memory get a swap (AMR `*_float_3`), none in IND.
 Dashboard: `Pipeline._begin_batch` reset `pipeline.live`, so a `cli run` batch with console
 output showed "running, 0 decisions" while it decided alphas. Research runs were not affected.
 Test: `test_a_cli_batch_with_console_output_reaches_the_dashboard`.
+
+## Run rs20261128135258 and four fixes (2026-11-28, owner)
+
+Run (ASI/CHN/GBR, plan v5, 50 simulations, 57 model calls; stopped on the BRAIN login
+reserve): no accept. GBR model38 value + analyst7 breadth lineage
+(`rs20261126060436r01a204f1_002`): five children pass every check that has a value and wait
+on PROD_CORRELATION (best `_r1c_r2h`, STATISTICAL, Sharpe 2.65, fitness 1.86); four more fail
+only the IS ladder (1.42-1.52 vs 1.58). Daily PnL correlation with the submitted GBR alpha
+`omPeQo1E` 0.28-0.43. CHN: 13 of 14 fresh alphas negative (retail buying ranked as a buy
+signal, retail portfolio returns, model307 sales shares); 6 simulations went to breadth blends
+of three negative CHN parents decided repair while CHN flips were on. ASI fundamental23 and
+model77: |Sharpe| <= 0.38. Two model77 alphas refused by BRAIN for `ts_backfill(x, 5, std=2.0)`.
+Qwen refused 14 requests as too large; the Lesson Writer fell back to rules.
+
+Fixes:
+1. **Old flip decisions re-judged** (`Pipeline._flip_now_refused`): at run start a negative
+   alpha in a short-restricted market whose decision (repair or reject) differs under today's
+   flip rules is decided again. On memory: the three CHN parents and the old retail-flow root
+   go to reject; a second pass changes nothing.
+2. **CHN costs and direction.** The four CHN flips fit one model: flipped return = -return -
+   2 x 0.22 x turnover (cost 0.21-0.26 per pair). `repair.flip_cost` {CHN: 0.22};
+   `evaluator.flip_estimate` gives the flip's Sharpe and fitness (same volatility, BRAIN's
+   fitness formula); a rejected negative alpha whose estimate is a near miss on every failing
+   class goes sign first (reason "flip estimated after trading costs") and the Repair Agent
+   may flip it. No CHN alpha in memory qualifies (best estimate 1.67, ladder too far).
+   Over 43 fresh CHN alphas median Sharpe is -0.33 below 15% turnover, -0.58 at 15-40%,
+   -1.66 above 40%: `critic.min_decay` {CHN: 10} revises a fresh CHN alpha with a smaller
+   decay to decay 10 (`<id>_c1`). The CHN region lesson (gen-v19) gives these numbers and the
+   direction of every CHN accept (contrarian to retail buying, plus analyst revision breadth).
+3. **Validator**: an argument name outside the operator's signature is an error, except
+   `fastexpr.yaml` `extra_keywords` (ts_backfill: ignore). Replay over memory and the archive:
+   only the 2 alphas BRAIN refused.
+4. **Request sizes.** `RequestFitClient` reserved 1,024 output tokens inside Qwen's limit,
+   which Groq counts on input only: `models.pace` now takes `input_tokens_per_minute` (Qwen
+   7,000, output 1,000). The Lesson Writer's `trimmed` never went below 9,449 characters
+   (all-region change effects were always kept), so "cut to 3,000" still sent 12,500 and no
+   model took it; it now drops the smallest groups until it fits. Blend Planner budget
+   `blend_plan.max_prompt_chars` 14,000 (lowest-ranked partner datasets cut; halved when no
+   model takes it); Strategy budget 12,000 (was 15,000; the run's largest Qwen request was
+   7,474 tokens). `tests/test_run_20261128_fixes.py`; 1104 tests pass.

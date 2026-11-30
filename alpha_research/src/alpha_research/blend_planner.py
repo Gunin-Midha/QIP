@@ -58,7 +58,7 @@ from .config import ConfigError
 from .fastexpr import FastExprError, FastExprSpec, analyze
 from .generator import GenerationError, ask_json, crowded_fields, field_role, heavily_used
 from .lever_stats import distance
-from .llm import LLMClient, ModelDown
+from .llm import LLMClient, ModelDown, RequestTooLarge
 from .schemas import CandidateRecord, ResultRecord
 
 BLEND_PLAN = "blend_plan"         # lever of a planned blend child
@@ -90,6 +90,10 @@ class BlendConfig:
     # unused signal (analyst69's least-used fields are metadata such as market status)
     min_field_alphas: int = 5
     family_items: int = 3        # revision families (breadth.py) listed first, per dataset
+    # whole planning request (instructions + user) at most this many characters: the
+    # lowest-ranked partner candidates go first (never below 2); a request no model takes is
+    # asked again with half the candidates. None = no cut
+    max_prompt_chars: int | None = None
 
     @classmethod
     def from_dict(cls, raw) -> "BlendConfig":
@@ -109,7 +113,7 @@ class BlendConfig:
                 kw[k] = raw[k]
         for k in ("max_candidates", "fields_per_candidate", "max_partners_per_lineage",
                   "partner_alone_per_wave", "min_overlap_days", "min_mechanism_chars",
-                  "min_field_alphas", "family_items"):
+                  "min_field_alphas", "family_items", "max_prompt_chars"):
             if k in raw:
                 v = raw[k]
                 if isinstance(v, bool) or not isinstance(v, int) or v < 0:
@@ -468,19 +472,44 @@ class BlendPlanner:
                    and TAG.search(o["candidate"].hypothesis or "")}
         failed_alone = {" ".join(a["expression"].split()) for p in candidates for a in p.alone
                         if a["sharpe"] < self.config.min_partner_sharpe}
-        user = blend_plan_user(parent, metrics, sorted(failing), candidates, tried,
-                               pairings(outcomes, parent.region, parent.delay, meta),
-                               list(lessons), max_variants, self.config)
-        try:
-            reply, calls = ask_json(self.llm, blend_plan_system(self.context, self.config),
-                                    user, max_output=self.max_output)
-        except GenerationError as exc:
-            plan.llm_calls += 2
-            plan.notes.append(f"blend plan: model reply unusable: {exc}")
-            return plan
-        except ModelDown as exc:
-            plan.notes.append(f"blend plan: no model available: {exc}")
-            return plan
+        system = blend_plan_system(self.context, self.config)
+        pairs = pairings(outcomes, parent.region, parent.delay, meta)
+
+        def request(n: int) -> str:
+            return blend_plan_user(parent, metrics, sorted(failing), candidates[:n], tried,
+                                   pairs, list(lessons), max_variants, self.config)
+
+        # candidates come ranked (proven first, then by score): cut from the end
+        n = len(candidates)
+        user = request(n)
+        cap = self.config.max_prompt_chars
+        while cap is not None and len(system) + len(user) > cap and n > 2:
+            n = max(2, int(n * 0.7))
+            user = request(n)
+        if n < len(candidates):
+            plan.notes.append(f"blend plan: prompt budget, {n} of {len(candidates)} partner "
+                              f"datasets listed ({len(system) + len(user):,} characters)")
+        while True:
+            try:
+                reply, calls = ask_json(self.llm, system, user, max_output=self.max_output)
+                break
+            except GenerationError as exc:
+                plan.llm_calls += 2
+                plan.notes.append(f"blend plan: model reply unusable: {exc}")
+                return plan
+            except RequestTooLarge as exc:
+                if n <= 2:
+                    plan.notes.append(f"blend plan: no model took the request: {exc}")
+                    return plan
+                n = max(2, n // 2)
+                user = request(n)
+                plan.notes.append(f"blend plan: request too large, {n} partner datasets "
+                                  f"listed")
+            except ModelDown as exc:
+                plan.notes.append(f"blend plan: no model available: {exc}")
+                return plan
+        candidates = candidates[:n]
+        plan.candidates = candidates
         plan.llm_calls += calls
         cands = {p.dataset: p for p in candidates}
         alone_left = self.config.partner_alone_per_wave

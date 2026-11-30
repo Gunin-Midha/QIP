@@ -277,4 +277,4 @@ def test_too_large_request_halves_the_evidence_and_asks_again(memory, candidate,
     # never fits: the rules stand (stops at lessons.MIN_PROMPT_CHARS)
     small = Fits(limit=10)
     out = learn(outcomes, SPEC, lambda r, d: META, cfg, llm=small)
-    assert out.source == "rules" and "unavailable" in out.notes[-1] and len(small.sizes) == 3
+    assert out.source == "rules" and "unavailable" in out.notes[-1] and len(small.sizes) == 4

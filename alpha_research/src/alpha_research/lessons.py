@@ -56,7 +56,7 @@ from .repair_agent import expression_fields
 AUDIENCES = ("generator", "repair")
 MAX_CHARS = 400
 # smallest evidence the Lesson Writer sends after halving it for a too-large request
-MIN_PROMPT_CHARS = 2500
+MIN_PROMPT_CHARS = 1500
 RATIO_MIN_SHARPE = 0.5
 COMPUTED_LAST = {"prod_correlation", "self_correlation"}
 MAX_DESCRIBED = 40
@@ -307,6 +307,14 @@ def trimmed(ev: dict, max_chars: int) -> dict:
     while size() > max_chars and any(r["scope"] != "all" for r in ce):
         last = max(i for i, r in enumerate(ce) if r["scope"] != "all")
         ce.pop(last)
+    # then the smallest groups of what is left, so the request really shrinks (run
+    # rs20261128135258: "cut to 3000 characters" still sent 9,449, all-region change
+    # effects being kept whatever the limit, and no model took it)
+    for key in ("change_effects", "production_correlation_by_data"):
+        rows = sorted(ev.get(key, []), key=lambda r: -(r.get("n") or 0))
+        while size() > max_chars and len(rows) > 1:
+            rows.pop()
+            ev[key] = rows
     return ev
 
 

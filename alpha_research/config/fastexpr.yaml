@@ -120,6 +120,13 @@ max_operators: 64
 # 2026-11-14). Add each new one BRAIN reports.
 reserved_names: [delta]
 
+# Keyword names BRAIN takes beyond the signatures above. Any other argument name outside an
+# operator's signature is an error (BRAIN: 'Unknown attribute "std"' for
+# ts_backfill(x, 5, std=2.0), 2026-11-28; replay over memory: only those 2 alphas).
+# ignore= is in BRAIN's ts_backfill description.
+extra_keywords:
+  ts_backfill: [ignore]
+
 # Bare words that are values, not datafields.
 # BRAIN's own docs write both true/false and True/False.
 constants: ["nan", "true", "false", "True", "False", "gaussian", "uniform", "cauchy"]

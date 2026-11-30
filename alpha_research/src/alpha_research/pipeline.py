@@ -352,7 +352,8 @@ class Pipeline:
         out = []
         for row in self.memory.candidate_outcomes():
             if (newly_repairable(row["decision"], row["result"], self.playbook)
-                    or self._flip_now_allowed(row["candidate"], row["decision"], row["result"])):
+                    or self._flip_now_allowed(row["candidate"], row["decision"], row["result"])
+                    or self._flip_now_refused(row["candidate"], row["decision"], row["result"])):
                 out.append(self._evaluate(row["candidate"], row["result"]))
         return out
 
@@ -372,6 +373,21 @@ class Pipeline:
         return all(evaluator.near_miss(failed, cls, shares, r,
                                        flipped=None if cls == "sharpe" else True)[0]
                    for cls in {evaluator.check_class(g.name) for g in failed})
+
+    def _flip_now_refused(self, c, d, r) -> bool:
+        """A negative alpha in a short-restricted market whose decision differs under the
+        current flip rules (``repair.flip_short_restricted`` off; ``repair.flip_cost`` may
+        send it to a flip whose estimate is a near miss): decide it again. Case (2026-11-28: three CHN parents at Sharpe -2.2 to -5.2,
+        decided repair while CHN flips were on, kept getting breadth-blend waves after the
+        flips were turned off; all 6 children negative). Only when today's decision differs,
+        so the same decision is never appended twice."""
+        if not (d is not None and d.decision in ("repair", "reject") and r is not None
+                and r.status == "complete" and c.region in SHORT_RESTRICTED_REGIONS
+                and not self.config.repair.sign_mirrors(c.region)
+                and any(v is not None and v < 0 for v in (r.sharpe, r.fitness))):
+            return False
+        now = self._base_decision(c, r)
+        return now.decision != d.decision
 
     def recheck_pending(self, only: set[str] | None = None) -> tuple[list[Outcome], list[str]]:
         """Fetch BRAIN's result again (one poll of the finished simulation, which re-reads
@@ -429,21 +445,28 @@ class Pipeline:
         result = self.simulator.recover(candidate, sim_id)
         return None if result is None else self._evaluate(candidate, result)
 
-    def _evaluate(self, candidate: CandidateRecord, result: ResultRecord) -> Outcome:
+    def _base_decision(self, candidate: CandidateRecord, result: ResultRecord):
+        """Gates, risk and ``evaluator.decide`` under the current config, nothing stored
+        (overfitting, diversity and the pool come after, in ``_evaluate``)."""
         config = self.config.for_settings(candidate.region, candidate.delay)
         gates = evaluator.run_gates(result, config)
         if result.status == "complete":
             veto, risk_checks, risk_reasons = risk.assess(result, config, gates)
         else:
             veto, risk_checks, risk_reasons = False, [], []
-        brain_only = config.gates.brain_checks_only   # a pass is BRAIN's checks alone
-        if brain_only and veto:
+        if config.gates.brain_checks_only and veto:   # a pass is BRAIN's checks alone
             veto = False
             risk_reasons = risk_reasons + ["risk veto recorded, not applied (gates.brain_checks_only)"]
-        decision = evaluator.decide(result, gates, self.playbook, risk_checks, veto, risk_reasons,
-                                    config.repair.near_miss_share,
-                                    config.repair.risk_neutralized_gap,
-                                    sign_mirrors=config.repair.sign_mirrors(candidate.region))
+        return evaluator.decide(result, gates, self.playbook, risk_checks, veto, risk_reasons,
+                                config.repair.near_miss_share,
+                                config.repair.risk_neutralized_gap,
+                                sign_mirrors=config.repair.sign_mirrors(candidate.region),
+                                flip_cost=config.repair.cost_of_flip(candidate.region))
+
+    def _evaluate(self, candidate: CandidateRecord, result: ResultRecord) -> Outcome:
+        config = self.config.for_settings(candidate.region, candidate.delay)
+        brain_only = config.gates.brain_checks_only   # a pass is BRAIN's checks alone
+        decision = self._base_decision(candidate, result)
 
         admitted_by_diversity = None
         if decision.decision == "accept":

@@ -31,6 +31,7 @@ Decision precedence (owner's choice: a definite failure beats "not evaluable"):
 
 from __future__ import annotations
 
+import math
 import re
 
 import dataclasses
@@ -407,12 +408,79 @@ def sharpe_route(failed: list[GateResult], result: ResultRecord, shares: dict | 
     return None
 
 
+COST_FLIP = "flip estimated after trading costs"
+
+
+def flip_estimate(result: ResultRecord | None, cost: float | None) -> tuple | None:
+    """(Sharpe, fitness) the flipped alpha is expected to show in a market where BRAIN
+    charges trading costs that a flip does not mirror, or None. ``cost`` = annual return
+    lost per unit of daily turnover in each orientation: flipped return = -return -
+    2 x cost x turnover, at the same volatility (return / Sharpe); fitness by BRAIN's
+    formula Sharpe x sqrt(|return| / max(turnover, 0.125)). CHN, 2026-11-28: four flips
+    fit cost 0.21-0.26 (-5.23 -> +0.47 at turnover 80%, -3.39 -> +0.07 at 57%, -2.23 ->
+    +0.96 at 36%); elsewhere flips mirror exactly."""
+    if result is None or cost is None:
+        return None
+    s, r, t = result.sharpe, result.returns, result.turnover
+    if s is None or r is None or t is None or s >= 0 or r >= 0:
+        return None
+    vol = r / s
+    if vol <= 0:
+        return None
+    r_flip = -r - 2.0 * cost * t
+    s_flip = r_flip / vol
+    f_flip = s_flip * math.sqrt(abs(r_flip) / max(t, 0.125))
+    return round(s_flip, 4), round(f_flip, 4)
+
+
+def _as_flipped(gates: list[GateResult], est: tuple) -> list[GateResult]:
+    """Gates with the Sharpe- and fitness-class values set to minus the flip estimate, so
+    the mirrored (sign-first) rules judge exactly the estimated flipped alpha."""
+    s_flip, f_flip = est
+    out = []
+    for g in gates:
+        cls = check_class(g.name)
+        if g.value is not None and cls == "sharpe" and g.name in ("sharpe", "brain:LOW_SHARPE"):
+            g = dataclasses.replace(g, value=-s_flip)
+        elif g.value is not None and cls == "fitness" and g.name in ("fitness", "brain:LOW_FITNESS"):
+            g = dataclasses.replace(g, value=-f_flip)
+        out.append(g)
+    return out
+
+
 def decide(result: ResultRecord, gates: list[GateResult], playbook: Playbook,
            risk_checks: list[GateResult] | None = None, risk_veto: bool = False,
            risk_reasons: list[str] | None = None,
            near_miss_share: dict | None = None,
            risk_neutralized_gap: float | None = None, *,
-           sign_mirrors: bool = True) -> DecisionRecord:
+           sign_mirrors: bool = True, flip_cost: float | None = None) -> DecisionRecord:
+    """``flip_cost`` (where a flip does not mirror, ``sign_mirrors`` False): a negative
+    alpha that would be rejected goes sign first when its ``flip_estimate`` is a near miss
+    on every failing class (reason ``COST_FLIP``; the Repair Agent may then flip it)."""
+    d = _decide(result, gates, playbook, risk_checks, risk_veto, risk_reasons,
+                near_miss_share, risk_neutralized_gap, sign_mirrors=sign_mirrors)
+    if d.decision != "reject" or sign_mirrors or flip_cost is None or d.failure_class in (
+            "incomplete",):
+        return d
+    est = flip_estimate(result, flip_cost)
+    if est is None or est[0] <= 0:
+        return d
+    flipped = dataclasses.replace(result, alt_stats=None)   # risk-neutralized: not mirrored
+    f = _decide(flipped, _as_flipped(gates, est), playbook, risk_checks, risk_veto,
+                risk_reasons, near_miss_share, risk_neutralized_gap, sign_mirrors=True)
+    if f.decision != "repair" or not any(r.startswith(SIGN_FIRST) for r in f.reasons):
+        return d
+    return dataclasses.replace(f, gate_results=d.gate_results, reasons=f.reasons + [
+        f"{COST_FLIP}: Sharpe {est[0]}, fitness {est[1]} (cost {flip_cost} x turnover "
+        f"{result.turnover} per orientation; measured Sharpe {result.sharpe})"])
+
+
+def _decide(result: ResultRecord, gates: list[GateResult], playbook: Playbook,
+            risk_checks: list[GateResult] | None = None, risk_veto: bool = False,
+            risk_reasons: list[str] | None = None,
+            near_miss_share: dict | None = None,
+            risk_neutralized_gap: float | None = None, *,
+            sign_mirrors: bool = True) -> DecisionRecord:
     risk_checks = list(risk_checks or [])
     risk_reasons = list(risk_reasons or [])
     all_checks = list(gates) + risk_checks

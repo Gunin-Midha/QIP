@@ -72,6 +72,6 @@ def test_pipeline_decides_chn_with_signed_values(config, playbook, memory, candi
 def test_generator_gets_the_chn_region_lesson():
     cfg = load_generator_config(ROOT / "config" / "generator.yaml")
     chn = lessons_for(cfg, "analyst", "CHN")
-    assert len(chn) == 3 and "does not mirror" in chn[1]
+    assert len(chn) == 3 and "contrarian" in chn[1] and "turnover" in chn[1]
     assert len(lessons_for(cfg, "analyst", "USA")) == 2
     assert "2.07" not in " ".join(chn)   # BRAIN's limits come from the market line only

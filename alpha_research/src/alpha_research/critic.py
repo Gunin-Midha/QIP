@@ -472,8 +472,10 @@ class Critic:
                  markets: Mapping[tuple, Mapping] | None = None,
                  limits: ComplexityLimits | None = None, max_output: int = 4096,
                  context: str = "", sparse: Mapping | None = None, sparse_lookback: int = 20,
-                 price_fields: Mapping | None = None):
+                 price_fields: Mapping | None = None, min_decay: Mapping | None = None):
         self.spec = spec
+        # region -> smallest decay for a fresh alpha (high trading costs); {} = rule off
+        self.min_decay = dict(min_decay or {})
         # {(region, delay) or None: fields of price/volume datasets}; empty = advisory off
         self.price_fields = price_fields or {}
         # {(region, delay) or None: sparse field ids} (SparseFieldRule.fields per market;
@@ -530,6 +532,7 @@ class Critic:
                             [i.text for i in issues], blocking=blocking)
             if not blocking and c.lever is None:
                 review = self._sparse_review(c, review)
+                review = self._decay_review(c, review)
             reviews[c.candidate_id] = review
         if self.llm is None or not use_model or not candidates:
             return reviews
@@ -585,6 +588,33 @@ class Critic:
         return dataclasses.replace(review, verdict="revise", revised=fixed, issues=review.issues
                                    + [f"{text}; revised to ts_backfill(<field>, "
                                       f"{self.sparse_lookback})"])
+
+
+    def _decay_review(self, c: CandidateRecord, review: Review) -> Review:
+        """A fresh alpha in a market with high trading costs (``critic.min_decay``) and a
+        smaller decay is revised to that decay (2026-11-28, CHN: median Sharpe -0.33 below
+        15% turnover, -0.58 at 15-40%, -1.66 above 40%; about 0.22 of annual return lost per
+        unit of daily turnover). Kept on a model revision too (applied to it)."""
+        floor = self.min_decay.get(c.region)
+        base = review.revised or c
+        if floor is None or base.decay is None or base.decay >= floor:
+            return review
+        text = (f"decay {base.decay} is below {floor}, the smallest decay for {c.region}: "
+                f"trading costs there take about 0.22 of annual return per unit of daily "
+                f"turnover; revised to decay {floor}")
+        if review.revised is not None:
+            revised = dataclasses.replace(review.revised, decay=floor)
+        else:
+            revised = assign_lineage(dataclasses.replace(c, decay=floor), c,
+                                     lever="critic_revision")
+            revised = dataclasses.replace(revised, candidate_id=f"{c.candidate_id}_c1",
+                                          model=c.model)
+        try:
+            revised.validate()
+        except SchemaError:
+            return dataclasses.replace(review, issues=review.issues + [text])
+        return dataclasses.replace(review, verdict="revise", revised=revised,
+                                   issues=review.issues + [text])
 
 
 class DebateJudge:

@@ -363,6 +363,10 @@ class FastExprSpec:
     max_operators: int | None = None
     # names BRAIN refuses as variables ('Attempted to use reserved variable name: "delta"')
     reserved_names: frozenset[str] = frozenset()
+    # keyword names BRAIN takes beyond the listed signature, per operator
+    # ('Unknown attribute "std"' for ts_backfill(x, 5, std=2.0), 2026-11-28: any other
+    # name outside the signature is an error)
+    extra_keywords: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | Path) -> "FastExprSpec":
@@ -401,8 +405,16 @@ class FastExprSpec:
         reserved = raw.get("reserved_names") or []
         if not isinstance(reserved, list) or not all(isinstance(x, str) and x for x in reserved):
             raise ConfigError("fastexpr spec: 'reserved_names' must be a list of names")
+        extra = raw.get("extra_keywords") or {}
+        if not isinstance(extra, dict) or not all(
+                isinstance(v, list) and all(isinstance(x, str) and x for x in v)
+                for v in extra.values()):
+            raise ConfigError("fastexpr spec: 'extra_keywords' must map operator -> list of names")
+        unknown = sorted(set(extra) - set(ops))
+        if unknown:
+            raise ConfigError(f"fastexpr spec: 'extra_keywords' names unknown operators {unknown}")
         return cls(ops, sets["groups"], sets["base_fields"], sets["constants"], limit,
-                   frozenset(reserved))
+                   frozenset(reserved), {k: frozenset(v) for k, v in extra.items()})
 
     def signatures(self) -> list[str]:
         return [op.signature for op in self.operators.values()]
@@ -567,8 +579,12 @@ class _Walker:
             # "group" encountered' for group_rank(x, group=country), 2026-11-23; "d" for
             # ts_product(x, d=5), 2026-11-15): only optional arguments take a keyword
             required = [p for p in op.params if p not in op.optional]
+            extra = self.spec.extra_keywords.get(node.name, frozenset())
             for key, _ in node.kwargs:
-                if key in required:
+                if key not in op.params and key not in extra:
+                    self.err(f"{node.name}: unknown argument name {key!r} (BRAIN: 'Unknown "
+                             f"attribute \"{key}\"'); signature: {op.signature}")
+                elif key in required:
                     self.err(f"{node.name}: required argument {key!r} must be written by "
                              f"position, not as {key}=... (BRAIN: 'Unknown attribute "
                              f"\"{key}\"'); signature: {op.signature}")
