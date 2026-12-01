@@ -718,6 +718,12 @@ def _research(args) -> int:
     config.require_holdout()  # before logging in or calling the model
     playbook = Playbook.load(args.playbook)
     agents = load_agents_config(args.agents)
+    if args.no_field_scan or args.scan_per_region is not None:
+        scan = agents.field_scan
+        scan = dataclasses.replace(
+            scan, enabled=scan.enabled and not args.no_field_scan,
+            **({} if args.scan_per_region is None else {"per_region": args.scan_per_region}))
+        agents = dataclasses.replace(agents, field_scan=scan)
     plans = load_plan(args.plan)
     seeds = load_seeds(args.plan)
     spec = FastExprSpec.load(args.fastexpr)
@@ -1014,6 +1020,10 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--per-round", type=int, default=10, help="simulation slots per round")
     rs.add_argument("--rounds", type=int, default=5)
     rs.add_argument("--seed", type=int, default=None)
+    rs.add_argument("--no-field-scan", action="store_true",
+                    help="skip the start-of-run field scan (agents.yaml field_scan)")
+    rs.add_argument("--scan-per-region", type=int, default=None,
+                    help="field-scan simulations per market this run (default: agents.yaml)")
     rs.add_argument("--no-caffeinate", action="store_true",
                     help="do not keep the Mac awake while the run goes (default: caffeinate)")
     rs.add_argument("--no-live", action="store_true",

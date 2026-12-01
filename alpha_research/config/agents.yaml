@@ -308,6 +308,50 @@ director:
   regions_per_run: 3
   region_balance_since: "2026-11-11"
 
+# Signal search (signal_search.py, owner 2026-12-01): BRAIN simulations that cost no model
+# call. Memory 2026-12-01: every accept came from a root at Sharpe >= ~1.25 that was then
+# blended or neutralized; 40 of 76 such roots never got a repair; runs used ~60 of BRAIN's
+# 5,000 daily simulations while the free model calls ran out.
+field_scan:
+  enabled: true
+  per_region: 12            # single-field alphas per market at each run's start (not counted
+                            # in --max-simulations; cli research --scan-per-region N / --no-field-scan)
+  per_dataset: 2            # at most this many fields of one dataset per run
+  min_coverage: 0.3
+  min_dataset_alphas: 300   # thinner datasets only after the others (designer.min_brain_alphas)
+  forms:                    # {f} = the field (VECTOR fields as vec_avg(f))
+    - rank(ts_backfill({f}, 63))
+  show_min_sharpe: 0.5      # the Generator sees scanned fields at |Sharpe| >= this
+  show_max: 8
+  min_field_alphas: 5       # fields at least this many BRAIN alphas use first (not crowded)
+  skip_descriptions:        # no signal: flags, calendar values, raw price levels (dry run
+                            # 2026-12-01 picked iso_week_number, a 20-F presence flag, option ask)
+    - '\bflag\b'
+    - '^indicator (showing|of) whether'
+    - 'week number|day of (the )?week|fiscal (year|period)|calendar'
+    - '\b(ask|bid|open(ing)?|clos(e|ing)|high|low)( trade)? price\b'
+    - '^(adjusted )?(opening|closing) price'
+    - 'used for the history wizard'
+    - '\bdate\b|\bname\b|classification|\bcode\b|\bauditor\b|\bregion\b|headquartered|report filing'
+    - '(transaction|trade) price|bollinger band|moving average of (the )?price'
+
+root_waves:
+  enabled: true
+  # strong root: usable raw Sharpe >= strong_share x the market's bar (1.2 at 1.58) and no
+  # repair wave: breadth blends + an accepted blend's partner (recipe), flip first when
+  # negative where flips mirror. Memory: breadth blends of strong parents median +0.32
+  # Sharpe, recipe blends +0.85.
+  strong_share: 0.76
+  strong_fixes: 3
+  # some signal: best of raw / risk-neutralized >= grid_share x bar and no repair wave:
+  # factor neutralizations. Memory (142 mechanical repairs): STATISTICAL lifted Sharpe >=
+  # 1.5x in 24% of tries, SLOW 21%, SLOW_AND_FAST 18%; windows, decay, rank, smoothing,
+  # truncation, backfill 0%.
+  grid_share: 0.4
+  grid_levers: [neutralize_statistical, neutralize_slow, neutralize_slow_and_fast]
+  grid_fixes: 2
+  max_resume: 3             # roots in memory (this run's regions, no child yet) at run start
+
 max_output: 4096                   # output cap for one model call
 
 # Model per agent. The provider comes from the model id (claude-*, gemini-* or a hosted
@@ -352,6 +396,12 @@ models:
     - groq:gpt-oss-120b
     - groq:qwen/qwen3.8-27b
     - nvidia/nemotron-3.5-lightning:free     # OpenRouter (shares the ~50 free calls a day)
+  # Generator only (owner 2026-12-01): never a critic, reviewer or another agent's fallback.
+  # Gemini Flash wrote the strongest alphas (24% of its fresh alphas reached Sharpe 1.3,
+  # the other models 7-12%) but its 20 free calls a day went mostly to other agents'
+  # fallbacks (judge, Pre-Filter, repair, strategy, lessons all fell back to the generator
+  # models first, Gemini listed first): run rs20261201062550 got 2 Gemini calls.
+  generation_only:
     - gemini-3.6-flash
   shadow_critics: false            # true = the other critics review every batch too (recorded only)
   prefilter: null

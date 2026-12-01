@@ -107,6 +107,8 @@ from .repair_agent import RepairAgent
 from .schemas import (GROUP_NEUTRALIZATIONS, NO_REGULAR_SIMULATION, REGION_SETTINGS,
                       CandidateRecord, SchemaError, experiment_hash)
 from .simulator import EMPTY_ALPHA
+from . import signal_search
+from .signal_search import RootWaveConfig, ScanConfig
 from .strategy import (StrategyConfig, StrategyEvolution, brain_limits,
                        prod_correlation_fields, region_notes, signal_evidence, arm_history,
                        arm_failures)
@@ -294,6 +296,14 @@ class ModelsConfig:
     # up: "balanced" (the one with the fewest calls so far this run, ties in list order) or
     # "first" (the first listed)
     critic_pick: str = "balanced"
+    # models that only write new alphas (owner 2026-12-01): never a critic, reviewer or
+    # another agent's fallback. Gemini Flash wrote the best alphas (24% of its fresh ones
+    # reached Sharpe 1.3, others 7-12%) but its 20 free calls a day went to fallbacks
+    generation_only: tuple[str, ...] = ()
+
+    def helper(self, model: str) -> bool:
+        """The model may serve agents other than the Generator."""
+        return model not in self.generation_only
 
     def all_models(self) -> list[str]:
         return list(dict.fromkeys([*self.generator, *self.critic, self.prefilter, self.debate,
@@ -302,7 +312,7 @@ class ModelsConfig:
     def primary_critic(self, generator_model: str) -> str | None:
         """First listed critic whose provider differs from the generator's."""
         g = provider_of(generator_model)
-        return next((c for c in self.critic if provider_of(c) != g), None)
+        return next((c for c in self.critic if provider_of(c) != g and self.helper(c)), None)
 
     def with_default(self, model: str) -> "ModelsConfig":
         """Replace the default model (``--model``); agents that named their own keep it."""
@@ -355,13 +365,15 @@ class AgentsConfig:
     price_categories: tuple[str, ...] = ()    # critic.price_volume_categories; () = advisory off
     min_decay: dict = field(default_factory=dict)  # critic.min_decay: region -> decay; {} = off
     lessons: LessonsConfig = field(default_factory=lambda: LessonsConfig(after_every_batch=False))
+    field_scan: ScanConfig = field(default_factory=ScanConfig)          # signal_search.py
+    root_waves: RootWaveConfig = field(default_factory=RootWaveConfig)  # signal_search.py
 
     def used_models(self) -> list[str]:
         """Model ids this config will call (agents with the model switched off left out)."""
         m = self.models
         used = list(m.generator)
         used += [m.strategy] if self.strategy.every_rounds else []
-        used += list(m.critic) if self.critic_model else []
+        used += [c for c in m.critic if m.helper(c)] if self.critic_model else []
         used += [m.prefilter] if self.prefilter.use_model else []
         used += [m.debate] if self.debate_model else []
         used += [m.repair] if self.repair_model else []
@@ -468,10 +480,24 @@ def models_config_from_dict(sec) -> ModelsConfig:
     pick = sec.get("critic_pick", "balanced")
     if pick not in ("balanced", "first"):
         raise ConfigError("agents config: models.critic_pick must be balanced or first")
-    return ModelsConfig(default=default, generator=_model_list(sec, "generator", default),
+    gen_only = sec.get("generation_only") or []
+    if isinstance(gen_only, str):
+        gen_only = [gen_only]
+    if not isinstance(gen_only, list) or not all(isinstance(m, str) and m for m in gen_only):
+        raise ConfigError("agents config: models.generation_only must be a list of model ids")
+    generator = _model_list(sec, "generator", default)
+    for m in gen_only:
+        if m not in generator:
+            raise ConfigError(f"agents config: models.generation_only names {m!r}, which is "
+                              "not a generator model")
+    for key, m in single.items():
+        if m in gen_only:
+            raise ConfigError(f"agents config: models.{key} is {m!r}, which is "
+                              "generation_only")
+    return ModelsConfig(default=default, generator=generator,
                         critic=_model_list(sec, "critic", default), shadow_critics=shadows,
                         max_output=dict(caps), pace={m: dict(v) for m, v in pace.items()},
-                        critic_pick=pick, **single)
+                        critic_pick=pick, generation_only=tuple(gen_only), **single)
 
 
 def agents_config_from_dict(raw) -> AgentsConfig:
@@ -538,6 +564,8 @@ def agents_config_from_dict(raw) -> AgentsConfig:
         price_categories=_categories(secs["critic"], "price_volume_categories"),
         min_decay=_min_decay(secs["critic"]),
         lessons=LessonsConfig.from_dict(raw.get("lessons")),
+        field_scan=ScanConfig.from_dict(raw.get("field_scan")),
+        root_waves=RootWaveConfig.from_dict(raw.get("root_waves")),
     )
 
 
@@ -867,7 +895,8 @@ class ResearchRun:
                                    datafields=typed, markets=mtyped, limits=limits,
                                    max_output=mo, context=ctx)
         # one Critic per critic model, plus a rules-only Critic (None) for when they are down
-        critic_models = (*m.critic, None) if agents.critic_model else (None,)
+        critic_models = ((*(c for c in m.critic if m.helper(c)), None) if agents.critic_model
+                         else (None,))
         rule = agents.sparse
         base = spec.base_fields
         sparse = ({None: rule.fields(self.field_meta, base),
@@ -903,7 +932,8 @@ class ResearchRun:
         if agents.blend.enabled and self.repairer.llm is not None:
             # the reviewer: critic models from another maker than the planner (repair model)
             planner_maker = provider_of(m.repair)
-            others = [cm for cm in m.critic if provider_of(cm) != planner_maker]
+            others = [cm for cm in m.critic
+                      if provider_of(cm) != planner_maker and m.helper(cm)]
             self.repairer.blend = BlendPlanner(
                 spec, agents.blend, llm=self.repairer.llm,
                 reviewer=FallbackLLM([self.llm(cm) for cm in others]) if others else None,
@@ -989,6 +1019,11 @@ class ResearchRun:
         self.wave_of: dict[str, str] = {}      # child id -> wave id, until it is decided
         self.wave_log: list[dict] = []
         self.overfitting_flags: list[dict] = []   # deflated-Sharpe misses, recorded only
+        # signal search (signal_search.py, owner 2026-12-01): field scans at the start, and
+        # root waves (strong: breadth/recipe blends; grid: factor neutralizations)
+        self.scan_log: dict = {"outcomes": []}
+        self.scan_used = 0
+        self.root_log: list[dict] = []
         self.warm_started = self._warm_start()
         self.region_sims, self.run_regions = self._pick_regions()
         # new-alpha slots are split by simulations before this run plus this run's NEW
@@ -1010,8 +1045,11 @@ class ResearchRun:
         return self._llms[model]
 
     def fallback(self, model: str) -> FallbackLLM:
-        """``model`` first, then the generator models, then every other model the run uses."""
-        order = dict.fromkeys([model, *self.models.generator, *self.agents.used_models()])
+        """``model`` first, then the generator models, then every other model the run uses;
+        ``models.generation_only`` models never stand in for another agent."""
+        order = dict.fromkeys([model, *(m for m in [*self.models.generator,
+                                                    *self.agents.used_models()]
+                                        if self.models.helper(m))])
         return FallbackLLM([self.llm(m) for m in order])
 
     def catalog_of(self, region: str, delay: int) -> tuple[list[str] | None, dict]:
@@ -1043,7 +1081,7 @@ class ResearchRun:
             return None, []
         g = provider_of(key[3])
         eligible = [c for c in self.models.critic
-                    if provider_of(c) != g and self.counter.is_up(c)]
+                    if provider_of(c) != g and self.counter.is_up(c) and self.models.helper(c)]
         if self.models.critic_pick == "balanced" and eligible:
             primary = min(eligible, key=lambda c: (self.counter.by_model.get(c, 0),
                                                    eligible.index(c)))
@@ -1246,6 +1284,11 @@ class ResearchRun:
             gen.evidence = signal_evidence(outcomes, region, delay, self.spec, fields)
         gen.history = arm_history(outcomes, plan.dataset, region, delay,
                                   gen.config.history_in_prompt)
+        scan_cfg = self.agents.field_scan
+        gen.scanned = signal_search.scan_lines(
+            signal_search.scan_results(outcomes, region, delay),
+            self.catalog_of(region, delay)[1] or {}, plan.dataset, scan_cfg,
+            known=set(fields) if fields else None)
         gen.failures = arm_failures(outcomes, plan.dataset, region, delay,
                                     max(gen.config.history_in_prompt, 4))
         gen.unused_ops = self.unused_ops
@@ -1384,22 +1427,32 @@ class ResearchRun:
         return None
 
     def _start_wave(self, key: tuple, cand: CandidateRecord, decision, result,
-                    priority=()):
-        """Ask the Repair Agent for a wave of fixes of ``cand`` and queue them together."""
-        rep = self.repairer.repair_wave(cand, decision, result, self._pool_expressions(),
-                                        priority=priority)
+                    priority=(), *, root: str | None = None):
+        """Ask the Repair Agent for a wave of fixes of ``cand`` and queue them together.
+        ``root`` ('strong' / 'grid'): a root wave (signal_search.py) instead of a repair
+        wave. Waves of a field-scan root never credit the Director (not an arm's idea)."""
+        if root is None:
+            rep = self.repairer.repair_wave(cand, decision, result, self._pool_expressions(),
+                                            priority=priority)
+        else:
+            cfg = self.agents.root_waves
+            rep = self.repairer.root_wave(
+                cand, decision, result, root, grid_levers=cfg.grid_levers,
+                size=cfg.strong_fixes if root == "strong" else cfg.grid_fixes)
         if rep.children:
             wid = f"{cand.candidate_id}/w{len(self.wave_log) + 1}"
             ids = [c.candidate_id for c in rep.children]
             self.waves[wid] = {"arm": key, "parent": (cand, decision, result),
-                               "pending": set(ids), "done": []}
+                               "pending": set(ids), "done": [],
+                               "credit": self._root_of(cand).lever != signal_search.SCAN_LEVER}
             for c in rep.children:
                 self.wave_of[c.candidate_id] = wid
                 self.repair_queue[key].append(c)
             self.wave_log.append({"wave": wid, "parent": cand.candidate_id, "arm": arm_label(key),
                                   "fixes": {c.candidate_id: c.lever for c in rep.children},
                                   "size": next((n for n in rep.notes
-                                                if n.startswith("wave size")), None),
+                                                if n.startswith(("wave size", "root wave ("))),
+                                               None),
                                   "priority": list(priority)})
         return rep
 
@@ -1426,7 +1479,7 @@ class ResearchRun:
             "decision": f"{o.decision} / {o.failure_class}",
             "distance": distance(o.decision_record, o.result, pen)} for c, o in done}
         accepted = [c.candidate_id for c, o in done if o.decision == "accept"]
-        if any(o.decision in DECIDED for _, o in done):
+        if any(o.decision in DECIDED for _, o in done) and wave.get("credit", True):
             self.director.update(self._current(key), bool(accepted))
         parent = _short_id(wave["parent"][0].candidate_id)
         if accepted:
@@ -1460,6 +1513,151 @@ class ResearchRun:
                        f"{', '.join(x.lever for x in rep.children)}")
         else:
             self._emit(f"  repair of {parent}: {base}; stopped ({rep.notes[-1]})")
+
+    def _root_of(self, cand: CandidateRecord) -> CandidateRecord:
+        """The first ancestor of ``cand`` in memory (``cand`` itself when it has none)."""
+        seen = set()
+        c = cand
+        while c.parent_id and c.parent_id not in seen:
+            seen.add(c.parent_id)
+            p = self.memory.get_candidate(c.parent_id)
+            if p is None:
+                break
+            c = p
+        return c
+
+    def _root_wave(self, key: tuple, cand: CandidateRecord, decision, result) -> dict | None:
+        """A root wave (signal_search.py) for a root that got no repair wave: 'strong' when
+        its usable Sharpe is near the bar, 'grid' when it has some signal. Returns the
+        report item, or None when the alpha is not such a root."""
+        mirrors = self.pipeline.config.repair.sign_mirrors(cand.region)
+        bar = self._market_bar(cand.region, cand.delay)
+        kind, why = signal_search.root_kind(cand, result, bar, mirrors, self.agents.root_waves)
+        if kind is None:
+            return None
+        rep = self._start_wave(key, cand, decision, result, root=kind)
+        item = {"root": cand.candidate_id, "kind": kind, "why": why,
+                "fixes": [c.lever for c in rep.children],
+                "children": [c.candidate_id for c in rep.children],
+                "notes": rep.notes[-4:]}
+        self.root_log.append(item)
+        if rep.children:
+            self._emit(f"  root wave ({kind}) for {_short_id(cand.candidate_id)}: {why}; "
+                       f"{', '.join(item['fixes'])}")
+        return item
+
+    def _market_arm(self, region: str, delay: int, dataset: str | None = None,
+                    model: str | None = None) -> tuple | None:
+        """A live arm of the market for alphas that are not an arm's idea (field scans):
+        the dataset's arm when there is one, else any arm of the market in the run."""
+        keys = [k for k in self.arms if k[1] == region and k[4] == delay and self._in_run(k)
+                and k not in self.inactive and k not in self.successor]
+        if not keys:
+            keys = [k for k in self.arms if k[1] == region and k[4] == delay]
+        if not keys:
+            return None
+        return (next((k for k in keys if k[0] == dataset and k[3] == model), None)
+                or next((k for k in keys if k[0] == dataset), None) or keys[0])
+
+    def _resume_roots(self) -> None:
+        """Roots in memory of this run's regions that never got a child: a root wave for
+        the strongest few (``root_waves.max_resume``). Memory 2026-12-01: 40 of 76 roots at
+        Sharpe >= 1.2 had none (rejected on recent Sharpe, fitness or Sharpe)."""
+        cfg = self.agents.root_waves
+        if not cfg.enabled or not cfg.max_resume:
+            return
+        outcomes = self.memory.candidate_outcomes()
+        parents = {row["candidate"].parent_id for row in outcomes}
+        models = arm_models(outcomes, self.memory.critic_reviews())
+        rows = []
+        for row in outcomes:
+            c, d, r = row["candidate"], row["decision"], row["result"]
+            if c.candidate_id in parents or d is None or d.decision == "accept" \
+                    or not signal_search.is_root(c) or c.candidate_id.startswith("hand"):
+                continue
+            if self.run_regions is not None and c.region not in self.run_regions:
+                continue
+            mirrors = self.pipeline.config.repair.sign_mirrors(c.region)
+            kind, _ = signal_search.root_kind(c, r, self._market_bar(c.region, c.delay),
+                                              mirrors, cfg)
+            if kind is None:
+                continue
+            strength = signal_search.usable_sharpe(r, mirrors) or 0.0
+            rows.append((kind != "strong", -strength, c.candidate_id, row))
+        rows.sort(key=lambda t: t[:3])
+        started = 0
+        for _, _, _, row in rows:
+            if started >= cfg.max_resume:
+                break
+            c = row["candidate"]
+            key = (self._arm_of(c, models.get(c.candidate_id))
+                   or self._market_arm(c.region, c.delay, c.dataset))
+            if key is None or not self._repair_ok(key):
+                continue
+            item = self._root_wave(key, c, row["decision"], row["result"])
+            if item is not None and item["children"]:
+                item["resumed"] = True
+                started += 1
+
+    def _field_scan(self) -> None:
+        """Field scan at the run's start (signal_search.py part 1): simple single-field
+        alphas in each of this run's markets, simulated together, no model call; they do not
+        count against --max-simulations and never credit the Director."""
+        cfg = self.agents.field_scan
+        if not cfg.enabled or not cfg.per_region:
+            return
+        outcomes = self.memory.candidate_outcomes()
+        markets = sorted({(k[1], k[4]) for k in self.arms if self._in_run(k)})
+        planned = []
+        for region, delay in markets:
+            fields, meta = self.catalog_of(region, delay)
+            if not meta:
+                continue
+            taken = signal_search.used_fields(outcomes, region, delay, self.spec)
+            per_form = max(1, cfg.per_region // max(1, len(cfg.forms)))
+            chosen = signal_search.choose_fields(meta, self.spec, self.generator_config,
+                                                 taken, cfg, per_form)
+            arm = self._market_arm(region, delay)
+            if arm is None:
+                continue
+            st = self.arms[arm].settings
+            catalog_fields = catalog_for(self._mtyped, self._typed, region, delay)
+            n = 0
+            for f in chosen:
+                for form, expr in enumerate(signal_search.scan_expressions(f, meta, cfg)):
+                    if n >= cfg.per_region:
+                        break
+                    ds = (meta.get(f) or {}).get("dataset") or st.dataset
+                    key = self._market_arm(region, delay, ds) or arm
+                    cid = f"{self.run_id}s_{region}_{n + 1:03d}"
+                    cand = CandidateRecord(
+                        candidate_id=cid, expression=expr, region=region,
+                        universe=st.universe, delay=delay, decay=st.decay,
+                        neutralization=st.neutralization, truncation=st.truncation,
+                        start_date=st.start_date, end_date=st.end_date, dataset=ds,
+                        family=ds, generation=0, lever=signal_search.SCAN_LEVER,
+                        model=signal_search.SCAN_MODEL, prompt_version=signal_search.SCAN_PROMPT,
+                        hypothesis=(f"{signal_search.scan_tag(f)} Field scan: {f} ({ds}) "
+                                    f"alone, form {form + 1}, to measure whether it carries "
+                                    f"signal in {region} before any model writes on it."))
+                    a = analyze(cand.expression, self.spec, datafields=catalog_fields,
+                                limits=self.generator_config.limits)
+                    if not a.ok or self.memory.has_result_for_hash(experiment_hash(cand)):
+                        continue
+                    planned.append((key, cand))
+                    n += 1
+        if not planned:
+            return
+        by_region = Counter(c.region for _, c in planned)
+        self._emit(f"--- field scan: {len(planned)} single-field alphas ("
+                   + ", ".join(f"{r} {n}" for r, n in sorted(by_region.items()))
+                   + "), no model calls")
+        for key, cand in planned:
+            self._simulate(key, cand, self.scan_log, credit=False)
+        self._flush()
+        done = [o for o in self.scan_log["outcomes"]]
+        strong = [o for o in done if o.get("root_wave")]
+        self._emit(f"--- field scan done: {len(done)} decided, {len(strong)} got a root wave")
 
     def _reevaluate(self) -> None:
         """Rejected alphas a lever can now address get a new decision from their stored
@@ -1868,6 +2066,15 @@ class ResearchRun:
             except LLMUnavailable as exc:
                 self.stop_reason = str(exc)
                 return self.report()
+        self._resume_roots()
+        try:
+            self._field_scan()
+        except SimulationQuotaExhausted as exc:
+            self.stop_reason = str(exc)
+            return self.report()
+        except BrainLoginRequired as exc:
+            self.stop_reason = f"BRAIN login lost: {exc}"
+            return self.report()
         idle = 0
         self._mark_progress()   # the loop guard counts from the first round
         for r in range(1, rounds + 1):
@@ -2493,7 +2700,11 @@ class ResearchRun:
     def _after_simulation(self, key: tuple, cand: CandidateRecord, log: dict, credit: bool,
                           outcome) -> None:
         self._mark_progress()
-        if outcome.result is not None and outcome.result.status != "invalid":
+        if cand.lever == signal_search.SCAN_LEVER:
+            if outcome.result is not None and outcome.result.status != "invalid":
+                self.scan_used += 1
+                self.region_sims[cand.region] = self.region_sims.get(cand.region, 0) + 1
+        elif outcome.result is not None and outcome.result.status != "invalid":
             self.sims_used += 1
             self.region_sims[cand.region] = self.region_sims.get(cand.region, 0) + 1
             if cand.lever in (None, "", "critic_revision"):
@@ -2534,12 +2745,19 @@ class ResearchRun:
             self.director.update(self._current(key), outcome.decision == "accept")
         if in_wave:   # the wave decides where repair goes next, once all its children are in
             self._wave_done(cand.candidate_id, cand, outcome)
-        elif outcome.decision == "repair" and outcome.decision_record is not None \
-                and not self.stop_requested:   # after Ctrl-C: resumed at the next start
-            rep = self._start_wave(key, cand, outcome.decision_record, outcome.result)
-            item["repair"] = rep.notes
-            if rep.children:
-                item["repair_wave"] = [c.candidate_id for c in rep.children]
+        else:
+            rep = None
+            if outcome.decision == "repair" and outcome.decision_record is not None \
+                    and not self.stop_requested:   # after Ctrl-C: resumed at the next start
+                rep = self._start_wave(key, cand, outcome.decision_record, outcome.result)
+                item["repair"] = rep.notes
+                if rep.children:
+                    item["repair_wave"] = [c.candidate_id for c in rep.children]
+            if (rep is None or not rep.children) and outcome.decision != "accept" \
+                    and outcome.decision_record is not None and not self.stop_requested:
+                root = self._root_wave(key, cand, outcome.decision_record, outcome.result)
+                if root is not None:
+                    item["root_wave"] = root
 
     def _market_datasets(self) -> dict[tuple, set[str]]:
         """{(region, delay): datasets in that market's catalog} for every market with an arm."""
@@ -2673,6 +2891,11 @@ class ResearchRun:
                 self.memory.candidate_outcomes(), self.run_id, self.spec,
                 self.generator_config, self.catalog_of),
             "simulations_used": self.sims_used,
+            # signal search (signal_search.py): field scans (not in simulations_used) and
+            # root waves (strong roots: blends; some signal: factor neutralization grid)
+            "field_scan": {"simulations": self.scan_used,
+                           "outcomes": self.scan_log["outcomes"]},
+            "root_waves": self.root_log,
             "max_concurrent": self.max_concurrent,
             "model_calls": self.counter.calls,
             "model_calls_by_model": dict(self.counter.by_model),

@@ -1274,6 +1274,19 @@ Owner: track runs on a web page instead of the terminal, this Mac only, Grafana 
 Hard rule 1 now allows this one server module; the definition-of-done greps exclude
 `*dashboard*`.
 
+Pipeline tab (2026-12-01, owner: an architecture diagram where each agent opens detailed
+statistics on how it performs). `dashboard_pipeline.py` (`PipelineView.build(days)`, endpoint
+`/api/pipeline?days=`) gives 15 stages, each with a role, two headline numbers, a health colour
+from one named display rule, tiles, bar charts and tables, plus the flow counts drawn on the
+arrows. Sources: the cached alpha rows, run reports (rounds: written, validator refusals,
+Pre-Filter and Critic drops, evolutions, slots, refills; repair waves, resumed-repair notes,
+model calls/downs/too-large/pauses, flags, lessons notes) and small memory tables (critic
+reviews, lessons, arm designs, submission times for time on BRAIN, decision gates for the
+deflated Sharpe). Fresh alphas and repair deltas are counted as in the What works tab. On all
+of memory (2026-12-01) it takes 0.5 s. Not recorded anywhere yet: the Debate judge's rulings
+(the Critic panel says so). Tests: `test_pipeline_tab_has_every_stage_with_its_statistics`,
+`test_pipeline_endpoint_and_time_range`.
+
 ## Arm quality after run rs20261128045753 (2026-11-28, owner)
 
 Run `rs20261128045753` (DEU, GLB, JPN; still going when analysed): 43 alphas, all rejected,
@@ -1502,3 +1515,29 @@ and `neutralize_statistical` in `sub_universe` (factor ones only when risk-neutr
 >= 0.9 x bar, `feasibility.blocked` rule e), and blends are built on the flipped base when the
 base's own Sharpe is negative and flips mirror. Hand test: `candidates/rescue_20261130_ind.json`.
 `tests/test_run_20261130_fixes.py`; 1117 tests pass.
+
+## Signal search (2026-12-01)
+
+Review of memory (549 fresh alphas, consultant era) after run `rs20261201062550` (USA/GLB/AMR,
+60 simulations, no accept, mean |Sharpe| of fresh alphas 0.36):
+
+- Every accept (19) traces to a root that already had Sharpe >= ~1.25 raw or
+  risk-neutralized; it then reached the bar through a blend or a factor neutralization.
+- Strong starts (raw >= 1.2, a mirroring negative, or risk-neutralized >= 1.2) by region:
+  GBR 9/26, EUR 7/22, ASI 9/50, IND 4/27, JPN 8/63, USA 7/70, AMR 2/82, DEU 2/67, GLB 2/87.
+  Owner: keep equal region turns.
+- 40 of 76 strong roots never got a repair child (rejected on recent Sharpe 10, fitness 7,
+  Sharpe 15 (mostly CHN negatives)); 8 became accepts.
+- Mechanical repair children vs parent Sharpe (142): windows, decay, rank, smoothing,
+  truncation, backfill never reached 1.5x; STATISTICAL 24%, SLOW 21%, SLOW_AND_FAST 18%.
+  Blends of strong parents: breadth +0.32 median Sharpe (16 of 28 >= 1.58), recipe +0.85
+  (12 of 16).
+- A run uses ~60 of BRAIN's 5,000 daily simulations; free model calls are the limit, and
+  Gemini (best generator: 24% of its fresh alphas >= 1.3) spent its 20 a day on other
+  agents' fallbacks.
+
+Built: field scans, root waves (strong: blends; grid: factor neutralizations) and
+generation-only models (README "Signal search"). Dry run on a memory copy: 16 strong and
+110 grid roots have no child; scan picks for USA/GLB/AMR checked by hand (flags, dates,
+names, codes and price levels filtered out by `skip_descriptions`).
+

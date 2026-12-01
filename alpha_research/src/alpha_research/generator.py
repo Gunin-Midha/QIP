@@ -1014,11 +1014,13 @@ def build_system_prompt(spec: FastExprSpec, datafields: Collection[str] | None,
                         prod_failed: dict | None = None, dataset: str | None = None,
                         lessons: Sequence[str] = (),
                         partners: Sequence[tuple[str, float]] = (),
-                        spotlight: Sequence[tuple[str, str]] = ()) -> str:
+                        spotlight: Sequence[tuple[str, str]] = (),
+                        scanned: Sequence[tuple[str, float]] = ()) -> str:
     """``prod_failed``: {field: our alphas using it that failed BRAIN's PROD_CORRELATION}
     in this market (memory); those fields count as crowded too. ``dataset``: the arm's,
     listed first. ``partners``: (field of another dataset, best |Sharpe| of our alphas using
-    it in this market), offered for blends."""
+    it in this market), offered for blends. ``scanned``: (field, signed Sharpe of the field
+    alone in our field scan of this market, signal_search.py)."""
     lines = [
         "You are a quantitative researcher writing alpha expressions for the WorldQuant "
         "BRAIN platform, in the Fast Expression language.",
@@ -1131,6 +1133,13 @@ def build_system_prompt(spec: FastExprSpec, datafields: Collection[str] | None,
                          "parts for a blend: "
                          + ", ".join(f"{_annotate(f, meta, config)} |Sharpe| {v:.2f}"
                                      for f, v in partners))
+        if scanned:
+            lines.append("Fields we simulated alone in this market (a plain rank of the field, "
+                         "group neutralization; Sharpe of that test, negative = the field "
+                         "works with the opposite sign). Measured signal worth building on or "
+                         "blending in; every listed field above stays usable: "
+                         + ", ".join(f"{_annotate(f, meta, config)} Sharpe {v:+.2f}"
+                                     for f, v in scanned))
         if config.min_signal_sources is not None and meta:
             lines.append(
                 f"Every alpha must combine at least {config.min_signal_sources} independent "
@@ -1346,6 +1355,9 @@ class AlphaGenerator:
         # loop before each batch (strategy.signal_evidence, strategy.arm_history)
         self.evidence: dict[str, float] = {}
         self.history: list[str] = []
+        # (field, signed Sharpe) from our field scans of this market (signal_search.py),
+        # set by the research loop before each batch
+        self.scanned: list[tuple[str, float]] = []
         # the arm's latest failure classes and the operators our alphas never used (set by
         # the research loop) choose the operator spotlight; the offset rotates it
         self.failures: list[str] = []
@@ -1470,7 +1482,8 @@ class AlphaGenerator:
                                               f"{self.settings.delay}",
                                        prod_failed=self.prod_failed,
                                        dataset=self.settings.dataset, lessons=lessons,
-                                       partners=partners, spotlight=spot)
+                                       partners=partners, spotlight=spot,
+                                       scanned=self.scanned)
 
         # the prompt budget: fewer fields until system + request fit (the least relevant
         # fields go first: the listing is ranked), never below MIN_PROMPT_FIELDS

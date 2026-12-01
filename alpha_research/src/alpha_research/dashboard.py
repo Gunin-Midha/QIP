@@ -7,7 +7,8 @@ machine are refused, so a web page elsewhere cannot read the data through the br
 (DNS rebinding).
 
 Endpoints: ``/`` the page; ``/api/live``, ``/api/alphas``, ``/api/alpha?id=``, ``/api/runs``,
-``/api/pool``, ``/api/levers``, ``/api/models``, ``/api/overview``.
+``/api/pool``, ``/api/levers``, ``/api/models``, ``/api/overview``, ``/api/pipeline?days=``
+(dashboard_pipeline.py: the Pipeline tab's architecture diagram and per-stage statistics).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .dashboard_data import DashboardData
+from .dashboard_pipeline import PipelineView
 
 HOST = "127.0.0.1"
 PAGE = Path(__file__).with_name("dashboard.html")
@@ -27,6 +29,8 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 
 
 def make_handler(data: DashboardData):
+    pipeline = PipelineView(data)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "qip-dashboard"
 
@@ -72,6 +76,12 @@ def make_handler(data: DashboardData):
                     self._json(data.models())
                 elif url.path == "/api/overview":
                     self._json(data.overview())
+                elif url.path == "/api/pipeline":
+                    try:
+                        days = float((q.get("days") or ["0"])[0]) or None
+                    except ValueError:
+                        days = None
+                    self._json(pipeline.build(days))
                 else:
                     self._send(404, b"not found", "text/plain")
             except Exception as exc:   # one bad request must not stop the server

@@ -757,6 +757,15 @@ log), Overview, Alphas (filter, sort, click a row for checks, yearly Sharpe, PnL
 Runs, Pool & submissions, What works (repair fixes, generator models, datasets). Charts load
 Chart.js from jsDelivr; without internet the tables still work.
 
+Pipeline tab (2026-12-01): an architecture diagram of the whole research loop (Arm Designer,
+Director, Strategy Evolution, Generator, Pre-Filter, Critic & Debate, BRAIN Simulator,
+Evaluator, Overfitting & Risk, Repair Agent, Blend Planner, Pool, Lesson Writer, models,
+memory). Each box shows two headline numbers and a health colour (a display rule named under
+the stage, never a decision rule); arrows carry the alpha counts between stages. Click a box
+(or open `#pipeline=<stage>`, e.g. `#pipeline=repair`) for that stage's statistics: tiles, bar
+charts and tables from memory and the run reports. The time range applies. Built by
+`dashboard_pipeline.py` (`/api/pipeline?days=`).
+
 ## Regenerating fixtures
 
 ```bash
@@ -885,3 +894,25 @@ rechecking BRAIN's late checks go first; `repair.recheck_every_rounds` rechecks 
 - **OQ-14 Data Scientist input.** The datafield audit needs a dates × instruments matrix
   per field. BRAIN's API (as far as the web app shows) does not provide raw data, so decide
   the source: BRAIN's per-field statistics, an outside data source, or probe simulations.
+
+## Signal search (2026-12-01)
+
+BRAIN simulations that cost no model call (`signal_search.py`; settings in
+`config/agents.yaml` `field_scan` and `root_waves`):
+
+- **Field scan.** At each research run's start, 12 single-field alphas per market
+  (`rank(ts_backfill(f, 63))` under the market's group neutralization) on fields we have
+  never used there: signal fields, not crowded, BRAIN-used ones first, flags/dates/price
+  levels skipped. They do not count in `--max-simulations`. The Generator then sees the
+  scanned fields' Sharpe. `--no-field-scan` skips it, `--scan-per-region N` sizes it.
+- **Root waves.** A fresh, critic-revised or scanned alpha that got no repair wave:
+  near the bar (usable Sharpe >= 0.76 x bar) it gets analyst-breadth and recipe blends
+  (a negative one where flips mirror: its flip first); with some signal (>= 0.4 x bar,
+  raw or risk-neutralized) it gets BRAIN's factor neutralizations (STATISTICAL, SLOW,
+  SLOW_AND_FAST), the only mechanical changes that ever lifted Sharpe 1.5x in memory.
+  Up to 3 such roots from memory get a wave at a run's start.
+- **Generation-only models.** `models.generation_only` (Gemini Flash): it writes alphas and
+  is never a critic or another agent's fallback, so its 20 free calls a day go to new alphas.
+
+Report keys: `field_scan`, `root_waves`.
+

@@ -37,7 +37,10 @@ ONE_MODEL = ModelsConfig(default="claude-test", generator=("claude-test",), crit
 AGENTS = dataclasses.replace(MAIN_AGENTS, models=ONE_MODEL, refill_passes=0,
                              repair=dataclasses.replace(MAIN_AGENTS.repair, wave_tiers=(),
                                                         value_sharpe_share=None,
-                                                        fill_freed_slots=False))
+                                                        fill_freed_slots=False),
+                             # signal search has its own tests (test_signal_search.py)
+                             field_scan=dataclasses.replace(MAIN_AGENTS.field_scan, enabled=False),
+                             root_waves=dataclasses.replace(MAIN_AGENTS.root_waves, enabled=False))
 ARM = ("pv1", "USA", "gen-v19", "claude-test", 1)
 SETTINGS = {"region": "USA", "universe": "TOP3000", "delay": 1, "decay": 4,
             "neutralization": "SUBINDUSTRY", "truncation": 0.08,
@@ -454,8 +457,13 @@ def test_main_agents_config_loads():
     assert a.models.repair != a.models.default
     assert "mistral" not in {provider_of(m) for m in a.models.all_models()}
     assert not a.models.shadow_critics
-    # Gemini (20 calls/day) is no agent's default and only the last-resort critic
-    assert "gemini" not in a.models.default and a.models.critic[-1].startswith("gemini")
+    # Gemini (20 calls/day) is no agent's default and, since 2026-12-01, a generator only:
+    # never a critic or another agent's fallback
+    assert "gemini" not in a.models.default
+    assert a.models.generation_only == ("gemini-3.6-flash",)
+    assert not any(m.startswith("gemini") for m in a.models.critic)
+    # signal search on (signal_search.py)
+    assert a.field_scan.enabled and a.root_waves.enabled
     for g in a.models.generator:
         assert provider_of(a.models.primary_critic(g)) != provider_of(g)
 
@@ -530,6 +538,8 @@ def test_cli_research_end_to_end(tmp_path, monkeypatch, capsys):
         agents[name]["use_model"] = False
     agents["strategy"]["every_rounds"] = 0
     agents["models"]["generator"] = ["claude-sonnet-5-5"]
+    agents["models"]["generation_only"] = []
+    agents["field_scan"]["enabled"] = False
     (tmp_path / "agents.yaml").write_text(yaml.safe_dump(agents))
     plan = write_plan(tmp_path, [{"dataset": "pv1", "settings": SETTINGS, "hypotheses": ["reversal"]}])
     script = tmp_path / "script.json"

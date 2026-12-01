@@ -1133,6 +1133,78 @@ class RepairAgent:
                              "tried or did not apply")
         return out
 
+    def root_wave(self, candidate: CandidateRecord, decision: DecisionRecord,
+                  result: ResultRecord | None, kind: str, *, grid_levers: Collection[str] = (),
+                  size: int = 3) -> RepairOutcome:
+        """A wave for a root that got no repair wave (signal_search.py, owner 2026-12-01), no
+        model call. ``kind`` 'strong': a negative root where flips mirror gets its flip
+        alone; else breadth blends, an accepted blend's partner (recipe_blend), then
+        ``grid_levers`` while room is left. 'grid': ``grid_levers`` (factor
+        neutralizations). The lineage budget applies; a root that already has children
+        gets none."""
+        out = RepairOutcome(candidate.candidate_id)
+        events, stats, outcomes = self.evidence()
+        if any(o["candidate"].parent_id == candidate.candidate_id for o in outcomes):
+            out.notes.append("no root wave: this alpha already has children")
+            return out
+        left, why = family_budget(candidate, outcomes, self.learning)
+        size = min(size, left)
+        if size <= 0:
+            out.notes.append(f"no root wave: {why if left <= 0 else 'size 0'}")
+            return out
+        self._outcomes = outcomes
+        out.notes.append(f"root wave ({kind}), size {size}")
+        seen = {(candidate.expression, candidate.universe, candidate.decay,
+                 candidate.neutralization, candidate.truncation)}
+
+        def add(child: CandidateRecord | None) -> None:
+            if child is None or len(out.children) >= size:
+                return
+            key = (child.expression, child.universe, child.decay, child.neutralization,
+                   child.truncation)
+            if key in seen or self.memory.has_result_for_hash(experiment_hash(child)):
+                out.notes.append(f"{child.lever}: same experiment as another fix or one in "
+                                 f"memory")
+                return
+            seen.add(key)
+            out.children.append(dataclasses.replace(
+                child, candidate_id=self._free_id(child.candidate_id, out.children)))
+            out.notes.append(f"{child.lever}: applied")
+
+        def lever(name: str) -> Lever:
+            return Lever(name, self.playbook.step_for(name) or {})
+
+        sharpe = result.sharpe if result is not None else None
+        if kind == "strong" and isinstance(sharpe, (int, float)) and sharpe < 0:
+            add(self._try(candidate, lever("flip_sign"), decision, result, (), events, out))
+            if not out.children:
+                out.notes.append("root wave: the flip did not apply")
+            return self._done(out)
+        if kind == "strong":
+            if self.breadth is not None:
+                for child in self._breadth_blends(candidate, decision, result, outcomes,
+                                                  size, out, force=True):
+                    add(child)
+            if len(out.children) < size:
+                try:
+                    rep = self._recipe_blend(candidate, lever(RECIPE_LEVER).step, result, out)
+                    add(self._child(candidate, rep, RECIPE_LEVER))
+                except LeverNotApplicable as exc:
+                    out.notes.append(f"{RECIPE_LEVER}: not applicable ({exc})")
+        for name in grid_levers:
+            if len(out.children) >= size:
+                break
+            add(self._try(candidate, lever(name), decision, result, (), events, out))
+        return self._done(out)
+
+    @staticmethod
+    def _done(out: RepairOutcome) -> RepairOutcome:
+        if out.children:
+            out.child, out.lever = out.children[0], out.children[0].lever
+        else:
+            out.notes.append("root wave: no fix applied")
+        return out
+
     def _combined(self, candidate: CandidateRecord, outcomes: list[dict], room: int,
                   out: RepairOutcome) -> list[CandidateRecord]:
         """Children that add an improving sibling's change to ``candidate`` (method: combine
@@ -1211,12 +1283,14 @@ class RepairAgent:
 
     def _breadth_blends(self, c: CandidateRecord, decision: DecisionRecord,
                         result: ResultRecord | None, outcomes: list[dict], room: int,
-                        out: RepairOutcome) -> list[CandidateRecord]:
+                        out: RepairOutcome, *, force: bool = False) -> list[CandidateRecord]:
         """Blends with analyst net revision breadth (breadth.py), built on the lineage's last
-        non-blend alpha: at most ``variants_per_wave`` and ``max_per_lineage``."""
+        non-blend alpha: at most ``variants_per_wave`` and ``max_per_lineage``. ``force``
+        (a strong root, signal_search.py): no failure-class or distance condition."""
         cfg = self.breadth
         failing = failing_classes(decision, result) | {decision.failure_class}
-        ok, why = breadth.eligible(decision, result, failing, cfg, distance)
+        ok, why = ((cfg.enabled, "strong root" if cfg.enabled else "breadth blends off")
+                   if force else breadth.eligible(decision, result, failing, cfg, distance))
         out.notes.append(f"breadth blend: {why}")
         if not ok or room <= 0:
             return []

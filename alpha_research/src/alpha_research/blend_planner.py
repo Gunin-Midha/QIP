@@ -529,6 +529,15 @@ class BlendPlanner:
         alone_left = min(self.config.partner_alone_per_wave,
                          max(0, self.config.partner_alone_per_lineage - len(alone_done)))
         new_partners = set()
+        # run rs20261201032415 crashed here: the model answered with a bare list (the
+        # variants alone) instead of the object asked for. A list is read as the variants
+        # (as the Critic and Pre-Filter do); anything else is an unusable reply.
+        if isinstance(reply, list):
+            reply = {"variants": reply}
+        elif not isinstance(reply, dict):
+            plan.notes.append(f"blend plan: model reply is not a JSON object "
+                              f"({type(reply).__name__})")
+            reply = {}
         for kind, items in (("blend", reply.get("variants")),
                             ("alone", reply.get("partner_alone"))):
             for item in items if isinstance(items, list) else []:

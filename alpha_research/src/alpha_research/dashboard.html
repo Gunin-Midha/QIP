@@ -162,6 +162,22 @@ table.gt { width: 100%; border-collapse: collapse; font-variant-numeric: tabular
 h4 { margin: 16px 0 6px; font-size: 13px; font-weight: 500; color: var(--text); }
 .chartbox { position: relative; }
 .more { text-align: center; padding: 8px; }
+
+/* pipeline diagram */
+.pipe-svg { width: 100%; height: auto; display: block; }
+.pipe-svg .node { cursor: pointer; }
+.pipe-svg .node rect.box { fill: var(--panel2); stroke: var(--border-strong); stroke-width: 1; }
+.pipe-svg .node:hover rect.box { stroke: rgba(204,204,220,0.5); }
+.pipe-svg .node.sel rect.box { stroke: var(--blue); stroke-width: 2; fill: rgba(87,148,242,0.10); }
+.pipe-svg .node .nm { fill: var(--text); font-size: 13px; font-weight: 600; }
+.pipe-svg .node .hl { fill: var(--text-weak); font-size: 11px; }
+.pipe-svg .edge { stroke: rgba(204,204,220,0.45); stroke-width: 1.4; fill: none; }
+.pipe-svg .edge.dash { stroke-dasharray: 4 4; stroke: rgba(204,204,220,0.3); }
+.pipe-svg .elbl { fill: var(--text-faint); font-size: 11px; }
+.pipe-svg .grp { fill: var(--text-faint); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.legend { display: flex; gap: 14px; color: var(--text-weak); font-size: 12px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.role { color: var(--text-weak); padding: 2px 0 6px; max-width: 980px; }
 </style>
 </head>
 <body>
@@ -187,6 +203,7 @@ h4 { margin: 16px 0 6px; font-size: 13px; font-weight: 500; color: var(--text); 
   <div class="tabs" id="tabs">
     <div class="tab" data-tab="live">Live <span class="badge" id="live-badge">–</span></div>
     <div class="tab" data-tab="overview">Overview</div>
+    <div class="tab" data-tab="pipeline">Pipeline</div>
     <div class="tab" data-tab="alphas">Alphas <span class="badge" id="alpha-badge">–</span></div>
     <div class="tab" data-tab="runs">Runs</div>
     <div class="tab" data-tab="pool">Pool &amp; submissions</div>
@@ -297,6 +314,10 @@ document.addEventListener("click", e => {
   if (th) { const st = tableState[th.dataset.t]; if (st.key === th.dataset.k) st.asc = !st.asc; else { st.key = th.dataset.k; st.asc = false; } render(); return; }
   const more = e.target.closest("[data-more]");
   if (more) { tableState[more.dataset.more].shown += 200; render(); return; }
+  const node = e.target.closest("[data-stage]");
+  if (node) { S.stage = node.dataset.stage; try { localStorage.setItem("qip-stage", S.stage); } catch (err) {}
+    history.replaceState(null, "", "#pipeline=" + S.stage); render();
+    const d = $("#stage-detail"); if (d) d.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
   const link = e.target.closest("[data-alpha]");
   if (link) { e.stopPropagation(); openAlpha(link.dataset.alpha); return; }
   const tr = e.target.closest("tr.click");
@@ -306,17 +327,19 @@ const alphaLink = id => id ? `<a data-alpha="${esc(id)}" class="mono">${esc(shor
 
 // ------------------------------------------------------------------ state
 const S = { tab: "live", live: null, alphas: null, runs: null, pool: null, levers: null, models: null,
-  liveRun: null, filt: { region: "", decision: "", origin: "", q: "" }, worksClass: "all", lastAlphas: 0, error: null };
-const TAB_NAMES = { live: "Live", overview: "Overview", alphas: "Alphas", runs: "Runs", pool: "Pool & submissions", works: "What works" };
+  liveRun: null, pipeline: null, stage: "generator", pipeDays: null, filt: { region: "", decision: "", origin: "", q: "" }, worksClass: "all", lastAlphas: 0, error: null };
+const TAB_NAMES = { live: "Live", overview: "Overview", pipeline: "Pipeline", alphas: "Alphas", runs: "Runs", pool: "Pool & submissions", works: "What works" };
 function inRange(iso) { const d = +$("#range").value; if (!d) return true; return iso && (Date.now() - new Date(iso)) <= d * 86400e3; }
 
 async function load(force = false) {
   try {
     const need = { live: ["live", "alphas"], overview: ["alphas", "pool", "runs"], alphas: ["alphas"], runs: ["runs"],
-      pool: ["pool"], works: ["levers", "models"] }[S.tab];
+      pipeline: ["pipeline"], pool: ["pool"], works: ["levers", "models"] }[S.tab];
     const jobs = [api("/api/live").then(x => S.live = x.runs)];
     for (const n of need) {
       if (n === "live") continue;
+      if (n === "pipeline") { const days = +$("#range").value;
+        jobs.push(api("/api/pipeline?days=" + days).then(x => { S.pipeline = x; S.pipeDays = days; })); continue; }
       if (n === "alphas" && !force && S.alphas && Date.now() - S.lastAlphas < 30000) continue;
       jobs.push(api("/api/" + n).then(x => { S[n] = n === "alphas" ? x.alphas : n === "runs" ? x.runs : n === "levers" ? x.levers : x;
         if (n === "alphas") S.lastAlphas = Date.now(); }));
@@ -338,7 +361,7 @@ function render() {
   if (S.alphas) $("#alpha-badge").textContent = S.alphas.length;
   const out = { html: "", after: [] };
   if (S.error) out.html += `<div class="notice err">Could not reach the dashboard server: ${esc(S.error)}</div>`;
-  ({ live: renderLive, overview: renderOverview, alphas: renderAlphas, runs: renderRuns, pool: renderPool, works: renderWorks })[S.tab](out);
+  ({ live: renderLive, overview: renderOverview, pipeline: renderPipeline, alphas: renderAlphas, runs: renderRuns, pool: renderPool, works: renderWorks })[S.tab](out);
   $("#main").innerHTML = out.html;
   out.after.forEach(f => f && f());
 }
@@ -478,6 +501,112 @@ function renderOverview(out) {
     { key: "prod_corr", label: "PROD", num: true, fmt: v => `<span class="${prodCls(v)}">${fmt(v, 3)}</span>` },
     { key: "decided_at", label: "Decided", fmt: v => `<span class="c-faint">${local(v)}</span>` },
   ], acc.slice().sort((a, b) => (b.decided_at || "").localeCompare(a.decided_at || "")), { click: true, limit: 12 }), { height: 310 }));
+}
+
+
+// ---------------- Pipeline: architecture diagram + per-stage statistics
+const HEALTH = { good: C.green, warn: C.yellow, bad: C.red, none: "rgba(204,204,220,0.35)" };
+const NODE_W = 150, NODE_H = 76;
+const COL = i => 20 + 225 * i;   // 7 columns, 75 px between boxes for the arrow labels
+const LAYOUT = {   // x, y of each stage's box in a 1540 x 560 drawing
+  strategy: [COL(1), 30], models: [COL(3), 30], auditor: [COL(6), 30],
+  designer: [COL(0), 210], director: [COL(1), 210], generator: [COL(2), 210], prefilter: [COL(3), 210],
+  critic: [COL(4), 210], simulator: [COL(5), 210], evaluator: [COL(6), 210],
+  memory: [COL(1), 390], lessons: [COL(2), 390], blend: [COL(4), 390], repair: [COL(5), 390], pool: [COL(6), 390],
+};
+function pipeFmt(v, kind) {
+  if (v == null || v === "") return `<span class="c-faint">–</span>`;
+  switch (kind) {
+    case "int": return typeof v === "number" ? v.toLocaleString() : esc(v);
+    case "num1": return fmt(v, 1); case "num2": return fmt(v, 2); case "num3": return fmt(v, 3);
+    case "pct": return typeof v === "number" ? pct(v, 0) : esc(v);
+    case "sharpe": return `<span class="${sharpeCls(v)}">${fmt(v)}</span>`;
+    case "delta": return `<span class="${v > 0 ? "c-green" : v < 0 ? "c-red" : ""}">${v > 0 ? "+" : ""}${fmt(v)}</span>`;
+    case "mono": return `<span class="mono">${esc(v)}</span>`;
+    case "time": return `<span class="c-faint">${local(v)}</span>`;
+    case "alpha": return alphaLink(v);
+    case "wrap": return esc(v);
+    default: return typeof v === "boolean" ? (v ? "yes" : "no") : esc(v);
+  }
+}
+function pipeDiagram(P) {
+  const st = Object.fromEntries(P.stages.map(s => [s.id, s])), f = P.flows || {};
+  const c = id => { const [x, y] = LAYOUT[id]; return { x, y, cx: x + NODE_W / 2, cy: y + NODE_H / 2, r: x + NODE_W, b: y + NODE_H }; };
+  const line = (a, b, label = "", { dash = false, from = "r", to = "l", lx = 0, ly = -6 } = {}) => {
+    const A = c(a), B = c(b);
+    const p1 = { r: [A.r, A.cy], l: [A.x, A.cy], t: [A.cx, A.y], b: [A.cx, A.b] }[from];
+    const p2 = { r: [B.r, B.cy], l: [B.x, B.cy], t: [B.cx, B.y], b: [B.cx, B.b] }[to];
+    const mx = (p1[0] + p2[0]) / 2 + lx, my = (p1[1] + p2[1]) / 2 + ly;
+    return `<path class="edge ${dash ? "dash" : ""}" d="M${p1[0]} ${p1[1]} L${p2[0]} ${p2[1]}" marker-end="url(#arr)"/>` +
+      (label ? `<text class="elbl" x="${mx}" y="${my}" text-anchor="middle">${esc(label)}</text>` : "");
+  };
+  const n = v => (v ?? 0).toLocaleString();
+  let edges = "";
+  edges += line("designer", "director", "arms");
+  edges += line("director", "generator", "slots");
+  edges += line("generator", "prefilter", `${n(f.generated)} written`);
+  edges += line("prefilter", "critic", `${n(f.prefilter_dropped)} dropped`);
+  edges += line("critic", "simulator", `${n(f.fresh)} fresh`);
+  edges += line("simulator", "evaluator", `${n(f.simulated)} results`);
+  edges += line("evaluator", "pool", `accept ${n(f.accept)}`, { from: "b", to: "t", lx: 34, ly: 0 });
+  edges += line("evaluator", "repair", `repair ${n(f.repair)}`, { from: "b", to: "t", lx: -6, ly: 4 });
+  edges += line("repair", "simulator", `${n(f.repair_children)} fixes`, { from: "t", to: "b", lx: -30, ly: 4 });
+  edges += line("blend", "repair", "blends");
+  edges += line("strategy", "director", "guidance", { from: "b", to: "t", lx: -34, ly: 0, dash: true });
+  edges += line("strategy", "generator", "", { from: "r", to: "t", dash: true });
+  edges += line("models", "generator", "", { from: "b", to: "t", dash: true });
+  edges += line("models", "critic", "", { from: "b", to: "t", dash: true });
+  edges += line("auditor", "evaluator", "flags", { from: "b", to: "t", lx: 22, ly: 0, dash: true });
+  edges += line("memory", "director", "warm start", { from: "t", to: "b", lx: -38, ly: 0, dash: true });
+  edges += line("memory", "lessons", "evidence", { dash: true });
+  edges += line("lessons", "generator", "lessons", { from: "t", to: "b", lx: 28, ly: 0, dash: true });
+  const L = c("lessons"), R = c("repair");
+  edges += `<path class="edge dash" d="M${L.cx} ${L.b} C ${L.cx} ${L.b + 60}, ${R.cx} ${R.b + 60}, ${R.cx} ${R.b + 2}" marker-end="url(#arr)"/>`;
+  const nodes = Object.keys(LAYOUT).filter(id => st[id]).map(id => {
+    const s = st[id], { x, y } = c(id), hl = s.headline || [];
+    return `<g class="node ${S.stage === id ? "sel" : ""}" data-stage="${id}"><title>${esc(s.name)}: ${esc(s.health_why || s.role)}</title>
+      <rect class="box" x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="4"/>
+      <rect x="${x}" y="${y}" width="4" height="${NODE_H}" rx="2" fill="${HEALTH[s.health] || HEALTH.none}"/>
+      <text class="nm" x="${x + 14}" y="${y + 24}">${esc(s.name)}</text>
+      <text class="hl" x="${x + 14}" y="${y + 44}">${esc(hl[0] || "")}</text>
+      <text class="hl" x="${x + 14}" y="${y + 60}">${esc(hl[1] || "")}</text></g>`;
+  }).join("");
+  return `<svg class="pipe-svg" viewBox="0 0 1540 540" role="img" aria-label="Research pipeline architecture">
+    <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="rgba(204,204,220,0.55)"/></marker></defs>${edges}${nodes}</svg>`;
+}
+function renderPipeline(out) {
+  $("#vars").innerHTML = "";
+  const P = S.pipeline;
+  if (!P) { push(out, `<div class="notice">Loading…</div>`); return; }
+  const legend = `<div class="legend"><span><i style="background:${C.green}"></i>doing well</span><span><i style="background:${C.yellow}"></i>watch</span>
+    <span><i style="background:${C.red}"></i>weak</span><span><i style="background:${HEALTH.none}"></i>no rule / no data</span>
+    <span class="c-faint">Click a stage for its statistics. Solid arrows: alphas; dashed: guidance, models and evidence. Time range applies.</span></div>`;
+  push(out, panel(24, "Research pipeline", legend + pipeDiagram(P), { right: P.days ? `last ${P.days} day(s)` : "all time" }));
+  const s = P.stages.find(x => x.id === S.stage) || P.stages[0];
+  if (!s) return;
+  out.html += `<div class="row-title" id="stage-detail">${esc(s.name)} <span class="pill" style="background:${HEALTH[s.health]}26;color:${HEALTH[s.health]}">${esc(s.health === "none" ? "no rule" : s.health)}</span></div>`;
+  out.html += `<div class="s24 role">${esc(s.role)}${s.health_why ? `<br><span class="c-faint">Colour: ${esc(s.health_why)}.</span>` : ""}</div>`;
+  const span = Math.max(3, Math.floor(24 / Math.max(1, s.tiles.length)));
+  s.tiles.forEach(t => {
+    const v = t.tone === "pct" && typeof t.value === "number" ? pct(t.value, 0)
+      : t.tone === "sharpe" && typeof t.value === "number" ? fmt(t.value) : esc(typeof t.value === "number" ? t.value.toLocaleString() : t.value);
+    const color = t.tone === "sharpe" ? sharpeCls(t.value) : { good: "c-green", warn: "c-yellow", bad: "c-red" }[t.tone] || "";
+    push(out, stat(span, t.label, v, { sub: esc(t.sub || ""), color }));
+  });
+  const bars = (s.bars || []).filter(b => b.rows && b.rows.length);
+  bars.forEach(b => {
+    const max = b.fmt === "pct" ? 1 : Math.max(...b.rows.map(r => Math.abs(r.value)), 1e-9);
+    push(out, panel(bars.length === 1 ? 24 : 12, b.title, barGauge(b.rows.map(r => ({ label: r.label, value: Math.abs(r.value), raw: r.value })), {
+      max, labelWidth: 230, color: r => b.fmt === "delta" ? (r.raw >= 0 ? C.green : C.red) : C.blue,
+      fmtv: (v, r) => pipeFmt(r.raw, b.fmt === "num1" || b.fmt === "num2" ? b.fmt : b.fmt === "delta" ? "delta" : b.fmt === "pct" ? "pct" : "int") }),
+      { height: Math.min(560, 70 + 26 * b.rows.length) }));
+  });
+  (s.tables || []).forEach((t, i) => {
+    const cols = t.cols.map(([key, label, kind]) => ({ key, label, num: ["int", "num1", "num2", "num3", "pct", "sharpe", "delta"].includes(kind),
+      cls: kind === "wrap" ? "wrap" : "", fmt: v => pipeFmt(v, kind) }));
+    push(out, panel(24, t.title, table(`pipe-${s.id}-${i}`, cols, t.rows || [], { limit: 50 }), { right: `${(t.rows || []).length} rows` }));
+  });
 }
 
 // ---------------- Alphas
@@ -701,14 +830,17 @@ document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(
 function setTab(t) { S.tab = t; try { localStorage.setItem("qip-tab", t); } catch (e) {} history.replaceState(null, "", "#" + t); load(); }
 document.querySelectorAll(".tab[data-tab]").forEach(t => t.onclick = () => setTab(t.dataset.tab));
 $("#refresh-btn").onclick = () => load(true);
-$("#range").onchange = () => { try { localStorage.setItem("qip-range", $("#range").value); } catch (e) {} render(); };
+$("#range").onchange = () => { try { localStorage.setItem("qip-range", $("#range").value); } catch (e) {} S.tab === "pipeline" ? load(true) : render(); };
 let timer = null;
 function schedule() { clearInterval(timer); const s = +$("#interval").value; if (s) timer = setInterval(() => { if (!document.hidden) load(); }, s * 1000); }
 $("#interval").onchange = () => { try { localStorage.setItem("qip-interval", $("#interval").value); } catch (e) {} schedule(); };
 try {
-  const h = location.hash.slice(1); const t = (TAB_NAMES[h] ? h : null) || localStorage.getItem("qip-tab"); if (t && TAB_NAMES[t]) S.tab = t;
+  const h = location.hash.slice(1); const pm = h.match(/^pipeline=(\w+)$/);
+  const t = pm ? "pipeline" : (TAB_NAMES[h] ? h : null) || localStorage.getItem("qip-tab"); if (t && TAB_NAMES[t]) S.tab = t;
+  if (pm) S.stage = pm[1];
   const r = localStorage.getItem("qip-range"); if (r) $("#range").value = r;
   const i = localStorage.getItem("qip-interval"); if (i) $("#interval").value = i;
+  const sg = localStorage.getItem("qip-stage"); if (sg && !pm) S.stage = sg;
 } catch (e) {}
 schedule();
 load(true);

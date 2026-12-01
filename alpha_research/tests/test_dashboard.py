@@ -217,3 +217,64 @@ def test_models_get_credit_for_accepts_anywhere_in_their_lineages(memory, candid
     assert m["gem"]["accepted_by_pipeline"] == 0 and m["gem"]["accepted_ids"] == ["hand_20261128_fix"]
     assert (m["qw"]["accepted_lineages"], m["qw"]["alphas"]) == (0, 1)
     assert "hand" not in m        # the hand fix is credited to the original's model
+
+
+# ------------------------------------------------------------------ pipeline tab (owner 2026-12-01)
+
+def test_pipeline_tab_has_every_stage_with_its_statistics(memory, candidate):
+    from alpha_research.dashboard_pipeline import PipelineView
+    rid = "rs20261127153052"
+    _store(memory, candidate, f"{rid}r01a1_001", sharpe=1.2, decision="repair")
+    _store(memory, candidate, f"{rid}r01a1_001_r1a", parent=f"{rid}r01a1_001",
+           lever="hump", sharpe=1.9, decision="accept", cls="none")
+    _store(memory, candidate, f"{rid}r01a1_001_r1b", parent=f"{rid}r01a1_001",
+           lever="breadth_blend", sharpe=0.9, decision="reject")
+    _store(memory, candidate, f"{rid}r01a2_001", sharpe=-0.4, region="IND")
+    memory.put_result(ResultRecord(f"{rid}r01a3_001", "timeout",
+                                   notes=["timeout: no completion after 1800s"]))
+    (memory.data_dir / f"{rid}.json").write_text(json.dumps({
+        "run_id": rid, "model_calls_by_model": {"gem": 7}, "models_down": {"gem": "HTTP 429 quota"},
+        "rounds": [{"round": 1, "allocation": {"a": 3}, "refills": [{"a": 1}],
+                    "arms": [{"arm": "a", "slots": 3, "generated": 4, "generator_rejected": 1,
+                              "prefilter_dropped": [["x_001", "near duplicate of y"]],
+                              "critic_dropped": [], "revised": []}],
+                    "evolution": {"prompt_version": "gen-v1+evo1", "source": "model",
+                                  "guidance": "try analyst data"}}],
+        "repair_waves": [{"fixes": {"a": "hump", "b": "breadth_blend"}}],
+        "resumed_repairs": [{"notes": ["no repair: wave size 0: distance 2.1"]}]}))
+    view = PipelineView(DashboardData(memory.data_dir)).build()
+    st = {s["id"]: s for s in view["stages"]}
+    assert set(st) == {"designer", "director", "strategy", "generator", "prefilter", "critic",
+                       "simulator", "evaluator", "auditor", "repair", "blend", "pool",
+                       "lessons", "models", "memory"}
+    for s in st.values():   # every stage is complete enough for the page to draw it
+        assert s["name"] and s["role"] and len(s["headline"]) == 2
+        assert s["health"] in ("good", "warn", "bad", "none")
+    f = view["flows"]
+    assert (f["generated"], f["prefilter_dropped"], f["simulated"]) == (4, 1, 4)
+    assert (f["accept"], f["repair"], f["repair_children"]) == (1, 1, 2)
+    tiles = lambda s: {t["label"]: t["value"] for t in st[s]["tiles"]}
+    assert tiles("repair")["Repair children"] == 2 and tiles("repair")["Accepted"] == 1
+    assert tiles("repair")["Raised Sharpe"] == 0.5          # +0.7 and -0.3
+    lev = {r["lever"]: r for r in st["repair"]["tables"][0]["rows"]}
+    assert lev["hump"]["median_d"] == 0.7 and lev["hump"]["who"] == "rules"
+    blocked = {r["label"]: r["value"] for r in st["repair"]["bars"][1]["rows"]}
+    assert blocked == {"too far from accept": 1}
+    assert {r["lever"] for r in st["blend"]["tables"][0]["rows"]} == {"breadth_blend"}
+    assert tiles("simulator")["Results"] == 5
+    why = {r["label"]: r["value"] for r in st["simulator"]["bars"][0]["rows"]}
+    assert why == {"timeout (our wait)": 1}
+    assert tiles("prefilter")["Dropped"] == 1 and tiles("strategy")["Evolutions"] == 1
+    models = {r["model"]: r for r in st["models"]["tables"][0]["rows"]}
+    assert models["gem"]["calls"] == 7 and models["gem"]["down_in_runs"] == 1
+    assert tiles("evaluator")["Accept"] == 1 and tiles("generator")["Fresh alphas simulated"] == 2
+
+
+def test_pipeline_endpoint_and_time_range(memory, candidate):
+    _store(memory, candidate, "hand_20261128_a")
+    data = DashboardData(memory.data_dir)
+    status, body = _get(data, "/api/pipeline?days=7")
+    assert status == 200 and json.loads(body)["days"] == 7.0
+    assert json.loads(_get(data, "/api/pipeline?days=0")[1])["since"] is None
+    assert json.loads(_get(data, "/api/pipeline?days=x")[1])["since"] is None
+    assert b'data-tab="pipeline"' in _get(data, "/")[1]

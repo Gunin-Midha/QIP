@@ -215,3 +215,19 @@ def test_brain_correlation_checks_count_as_lower_is_better():
             GateResult("brain:PROD_CORRELATION", False, v, 0.7, "")])
         return distance(dec, ResultRecord("x", "complete", sharpe=2.0))
     assert d(0.71) == round(0.01 / 0.7, 6) and d(0.93) == round(0.23 / 0.7, 6)
+
+
+def test_a_reply_that_is_not_an_object_does_not_crash(candidate):
+    # run rs20261201032415 crashed at start-up: the model answered with a bare list
+    par, outs = parent_setup(candidate)
+    cands = bp.partner_candidates(par["candidate"], par["result"], {"prod_correlation"}, outs,
+                                  meta(), SPEC, GEN, {}, CFG, 1.58)
+    for reply, n in ((plan_reply()["variants"], 1), ("just text in quotes", 0), (7, 0)):
+        pl = bp.BlendPlanner(SPEC, CFG, llm=ScriptedLLMClient([json.dumps(reply)]),
+                             reviewer=None)
+        plan = pl.plan(par["candidate"], par["decision"], par["result"], {"prod_correlation"},
+                       cands, catalog=list(meta()), outcomes=outs, meta=meta(), max_variants=4,
+                       metrics={}, tried=[])
+        assert [(v.dataset, v.weight) for v in plan.variants] == [("anl", 2.0)][:n]
+        if n == 0:
+            assert any("not a JSON object" in x for x in plan.notes)
