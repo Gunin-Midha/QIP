@@ -86,6 +86,7 @@ from .critic import (Critic, DebateJudge, ReviewOutcome, SparseFieldRule, nan_gu
 from .compare import arm_models, model_comparison
 from .fastexpr import FastExprSpec, analyze, catalog, catalog_for
 from .generator import (AlphaGenerator, GenerationError, GenerationSettings, GeneratorConfig,
+                        max_trade_value,
                         Source, dataset_appeal, dataset_catalog_for, dataset_category,
                         dataset_facts, field_role, load_dataset_meta)
 from .llm import (CallFailed, EmptyReply, LLMClient, LLMUnavailable, ModelDown, RateLimited,
@@ -104,11 +105,16 @@ from .lessons import LessonsConfig, for_agent, learn, summary
 from .lever_stats import LeverStats, RepairLearningConfig, distance, repair_events
 from .quality import generation_quality
 from .repair_agent import RepairAgent
-from .schemas import (GROUP_NEUTRALIZATIONS, NO_REGULAR_SIMULATION, REGION_SETTINGS,
+from .schemas import (GROUP_NEUTRALIZATIONS, MAX_TRADE_VALUES, NO_REGULAR_SIMULATION, POWER_POOL,
+                      REGION_SETTINGS,
                       CandidateRecord, SchemaError, experiment_hash)
 from .simulator import EMPTY_ALPHA
 from . import signal_search
+from . import feasibility
 from .signal_search import RootWaveConfig, ScanConfig
+from . import blend_check
+from .blend_check import BlendCheckConfig
+from .compare import generator_strength
 from .strategy import (StrategyConfig, StrategyEvolution, brain_limits,
                        prod_correlation_fields, region_notes, signal_evidence, arm_history,
                        arm_failures)
@@ -128,6 +134,8 @@ class LLMBudgetExhausted(LLMUnavailable):
 log = logging.getLogger(__name__)
 
 EMPTY_REPLIES_DOWN = 3       # empty replies in a row (after the cap retry) before a model is down
+# at the end of a run, wait this long for a background recheck's polls before the report
+RECHECK_FINAL_WAIT_SECONDS = 300.0
 PAUSE_MAX_SECONDS = 1800.0   # a 429 asking for at most this long pauses the model, not downs it
 SERVER_BUSY_DOWN = 3         # server-error pauses in a row (llm.ServerBusy) before a model is down
 
@@ -339,6 +347,12 @@ class AgentsConfig:
     min_batch: int | None = None   # an arm given slots gets at least this many (orchestrator.consolidate)
     stop_after_idle_rounds: int | None = None   # stop after this many rounds in a row with no simulation
     fresh_fill_freed_slots: bool = True   # a BRAIN slot freed mid-batch takes the round's new alphas
+    # continuous flow (owner 2026-12-01): when a freed slot finds the round's alphas all
+    # sent, the next round opens inside the running batch, so a decided alpha's slot is
+    # refilled at once; rounds stay units for the log, evolution and rechecks. Runs of
+    # 2026-11-30/12-01 averaged 1.9-2.8 alphas on BRAIN of 6 (each round drained to its
+    # slowest alpha before the next was generated)
+    continuous: bool = False
     # loop guard: stop when no alpha went to or came back from BRAIN for this many minutes,
     # or this many model calls were spent with no alpha going to BRAIN (None = off)
     stall_minutes: float | None = None
@@ -349,6 +363,10 @@ class AgentsConfig:
     # alphas pending on BRAIN's checks are fetched again every this many rounds during a
     # run (0 = only at the start); one decided repair starts its wave at once
     recheck_every_rounds: int = 0
+    # a mid-run recheck skips alphas rechecked less than this many minutes ago in the run
+    # (BRAIN's PROD_CORRELATION often takes hours; run rs20261201161420 spent 13 min a pass
+    # on the same 6 alphas); 0 = no gap
+    recheck_min_minutes: float = 0.0
     # each market's arms whose dataset gave us best |Sharpe| (raw or risk-neutralized) >=
     # evidence_sharpe get at least this share of the market's new-alpha slots (None = off)
     evidence_floor_share: float | None = None
@@ -367,6 +385,7 @@ class AgentsConfig:
     lessons: LessonsConfig = field(default_factory=lambda: LessonsConfig(after_every_batch=False))
     field_scan: ScanConfig = field(default_factory=ScanConfig)          # signal_search.py
     root_waves: RootWaveConfig = field(default_factory=RootWaveConfig)  # signal_search.py
+    blend_check: BlendCheckConfig = field(default_factory=BlendCheckConfig)  # blend_check.py
 
     def used_models(self) -> list[str]:
         """Model ids this config will call (agents with the model switched off left out)."""
@@ -414,6 +433,13 @@ def _opt_num(sec: dict, name: str, key: str, lo: float, hi: float) -> float | No
         return None
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
         raise ConfigError(f"agents config: {name}.{key} must be null or in [{lo}, {hi}]")
+    return float(v)
+
+
+def _recheck_gap(sec: dict) -> float:
+    v = sec.get("recheck_min_minutes", 0)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ConfigError(f"repair.recheck_min_minutes must be a number >= 0, got {v!r}")
     return float(v)
 
 
@@ -549,6 +575,8 @@ def agents_config_from_dict(raw) -> AgentsConfig:
                                               "stop_after_idle_rounds")),
         fresh_fill_freed_slots=(_bool(secs["director"], "director", "fill_freed_slots")
                                 if "fill_freed_slots" in secs["director"] else True),
+        continuous=(_bool(secs["director"], "director", "continuous")
+                    if "continuous" in secs["director"] else False),
         stall_minutes=_opt_num(secs["director"], "director", "stall_minutes", 1, 10000),
         stall_model_calls=(None if secs["director"].get("stall_model_calls") is None
                            else _pos_int(secs["director"], "director", "stall_model_calls")),
@@ -561,11 +589,13 @@ def agents_config_from_dict(raw) -> AgentsConfig:
         breadth=BreadthConfig.from_dict(raw.get("breadth_blend")),
         recheck_every_rounds=(_pos_int(secs["repair"], "repair", "recheck_every_rounds", lo=0)
                               if "recheck_every_rounds" in secs["repair"] else 0),
+        recheck_min_minutes=_recheck_gap(secs["repair"]),
         price_categories=_categories(secs["critic"], "price_volume_categories"),
         min_decay=_min_decay(secs["critic"]),
         lessons=LessonsConfig.from_dict(raw.get("lessons")),
         field_scan=ScanConfig.from_dict(raw.get("field_scan")),
         root_waves=RootWaveConfig.from_dict(raw.get("root_waves")),
+        blend_check=BlendCheckConfig.from_dict(raw.get("blend_check")),
     )
 
 
@@ -743,6 +773,16 @@ def _check_start_neutralization(settings: GenerationSettings, where: str) -> Non
                           "NONE per alpha with a reason; the Repair Agent tries them as levers)")
 
 
+def _seed_repr(st: GenerationSettings) -> str:
+    """The settings text an inline seed's id is hashed from: without the fields added
+    later (max_trade, track) while they are unset, so earlier seeds keep their ids."""
+    text = repr(st)
+    for name in ("max_trade", "track"):
+        if getattr(st, name) is None:
+            text = text.replace(f", {name}=None", "")
+    return text
+
+
 @dataclass(frozen=True)
 class SeedSpec:
     """An alpha from outside the plan's ideas to re-simulate first and then repair: one
@@ -766,7 +806,7 @@ def load_seeds(path: str | Path) -> list[SeedSpec]:
         return []
     if not isinstance(seeds, list):
         raise ConfigError("research plan 'seeds' must be a list")
-    defaults = raw.get("defaults") or {}
+    defaults = _plan_defaults(raw)
     regions = raw.get("regions") or {}
     out = []
     for i, s in enumerate(seeds):
@@ -788,8 +828,72 @@ def load_seeds(path: str | Path) -> list[SeedSpec]:
     return out
 
 
-def _load_plan_v2(raw: dict, path: Path) -> list[ArmPlan]:
+@dataclass(frozen=True)
+class PowerPoolTheme:
+    """A research plan's ``power_pool`` block: the run makes Power Pool alphas for one of
+    BRAIN's themes (owner 2026-12-02: theme runs are separate from the regular region
+    rotation). Every arm and seed of the plan gets ``track: power_pool`` and the theme's
+    ``max_trade``; the run works on the plan's regions only (no rotation) and on the plan's
+    own arms (no Arm Designer)."""
+    name: str
+    ends: date | None = None     # the theme's last day (BRAIN's announcement)
+    max_trade: str | None = "ON"
+    notes: str | None = None     # e.g. the stipend rule, shown in the report
+
+    def days_left(self, today: date | None = None) -> int | None:
+        if self.ends is None:
+            return None
+        return (self.ends - (today or datetime.now(timezone.utc).date())).days
+
+
+def _theme_block(raw) -> dict | None:
+    if not isinstance(raw, dict) or raw.get("power_pool") is None:
+        return None
+    block = raw["power_pool"]
+    if not isinstance(block, dict) or not isinstance(block.get("theme"), str) \
+            or not block["theme"].strip():
+        raise ConfigError("research plan 'power_pool' needs a 'theme' name")
+    return block
+
+
+def _plan_defaults(raw: dict) -> dict:
+    """The plan's ``defaults``, plus ``track``/``max_trade`` for a Power Pool plan."""
     defaults = raw.get("defaults") or {}
+    block = _theme_block(raw)
+    if block is None or not isinstance(defaults, dict):
+        return defaults
+    mt = max_trade_value(block.get("max_trade", "ON"))
+    return {**defaults, "track": POWER_POOL, **({"max_trade": mt} if mt is not None else {})}
+
+
+def load_theme(path: str | Path) -> PowerPoolTheme | None:
+    """The plan's ``power_pool`` block (``theme``, optional ``ends`` date, ``max_trade``,
+    ``notes``); None for a regular plan."""
+    try:
+        raw = yaml.safe_load(Path(path).read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigError(f"cannot read research plan {path}: {exc}") from exc
+    block = _theme_block(raw)
+    if block is None:
+        return None
+    if "regions" not in raw:
+        raise ConfigError("a Power Pool plan uses the 'regions' layout (plan v2)")
+    ends = block.get("ends")
+    if ends is not None and not isinstance(ends, date):
+        try:
+            ends = date.fromisoformat(str(ends))
+        except ValueError as exc:
+            raise ConfigError(f"research plan power_pool.ends: bad date {ends!r}") from exc
+    mt = max_trade_value(block.get("max_trade", "ON"))
+    if mt is not None and mt not in MAX_TRADE_VALUES:
+        raise ConfigError("research plan power_pool.max_trade must be ON, OFF or null")
+    notes = block.get("notes")
+    return PowerPoolTheme(block["theme"].strip(), ends, mt,
+                          notes.strip() if isinstance(notes, str) and notes.strip() else None)
+
+
+def _load_plan_v2(raw: dict, path: Path) -> list[ArmPlan]:
+    defaults = _plan_defaults(raw)
     regions = raw["regions"]
     if not isinstance(defaults, dict):
         raise ConfigError("research plan 'defaults' must be a mapping")
@@ -848,11 +952,19 @@ class ResearchRun:
                  datafields: list[str] | None = None, field_meta: dict | None = None,
                  markets: dict[tuple, tuple[list[str], dict]] | None = None,
                  seeds: list[SeedSpec] | None = None,
+                 theme: PowerPoolTheme | None = None,
                  seed: int | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic, out: TextIO | None = None,
                  run_id: str | None = None):
         self.budget = budget
+        # a Power Pool theme run (load_theme): the plan's own arms in its own regions; the
+        # Arm Designer writes regular arms, so it is off for this run
+        self.theme = theme
+        self._run_ids: set[str] = set()   # candidates simulated and decided in this run
+        if theme is not None and agents.designer.enabled:
+            agents = dataclasses.replace(
+                agents, designer=dataclasses.replace(agents.designer, enabled=False))
         self.agents = agents
         self._clock = clock
         self._progress_at: float | None = None   # last alpha to or from BRAIN (loop guard)
@@ -887,8 +999,12 @@ class ResearchRun:
         self.lessons = memory.latest_lessons()
         # thresholds from config and the plan's regions, shown to every agent's model
         self.seen_limits = brain_limits(memory.candidate_outcomes())   # BRAIN's, per market
-        self.ctx = ctx = brain_context(config, sorted({p.settings.region for p in plans}),
-                            seen_limits=self.seen_limits)
+        # a theme run: every agent's model is told the Power Pool bar and rules, not the
+        # regular one (owner 2026-12-02)
+        self.ctx = ctx = brain_context(
+            config.for_track(POWER_POOL) if theme is not None else config,
+            sorted({p.settings.region for p in plans}), seen_limits=self.seen_limits,
+            power_pool=spec.power_pool if theme is not None else None)
         m = self.models
         pf_llm = self.fallback(m.prefilter) if agents.prefilter.use_model else None
         self.prefilter = PreFilter(agents.prefilter, spec, memory, llm=pf_llm,
@@ -927,13 +1043,35 @@ class ResearchRun:
                                     generator_config=generator_config,
                                     lessons=self.lessons)
         self.repairer.flip_restricted = config.repair.flip_short_restricted
+        # the track this run repairs: lever learning reads only that track's repairs in a
+        # regular run, so Power Pool repairs never steer regular ones
+        self.repairer.track = POWER_POOL if theme is not None else None
         if agents.breadth.enabled:
             self.repairer.breadth = agents.breadth
+        # reviewers of blends are never among the strongest generator models (owner
+        # 2026-12-01): their free calls go to writing alphas (compare.generator_strength)
+        bc = agents.blend_check
+        self.top_generators = [g for g, _, _ in generator_strength(
+            memory.candidate_outcomes(), strong_sharpe=bc.strong_sharpe,
+            min_alphas=bc.min_alphas) if g in m.generator][:bc.exclude_top_generators]
+        if bc.enabled:
+            in_use = set(m.all_models())
+            pool = [x for x in (bc.models or m.critic) if m.helper(x) and x in in_use]
+            self.blend_reviewers, _ = blend_check.reviewer_models(
+                bc, pool, list(m.generator),
+                [(g, 0.0, 0) for g in self.top_generators])
+            self.repairer.blend_check = bc
+            self.repairer.blend_checker = (FallbackLLM([self.llm(x) for x in self.blend_reviewers])
+                                           if self.blend_reviewers else None)
+        else:
+            self.blend_reviewers = []
         if agents.blend.enabled and self.repairer.llm is not None:
-            # the reviewer: critic models from another maker than the planner (repair model)
+            # the reviewer: critic models from another maker than the planner (repair model),
+            # not among the strongest generators
             planner_maker = provider_of(m.repair)
             others = [cm for cm in m.critic
-                      if provider_of(cm) != planner_maker and m.helper(cm)]
+                      if provider_of(cm) != planner_maker and m.helper(cm)
+                      and cm not in self.top_generators]
             self.repairer.blend = BlendPlanner(
                 spec, agents.blend, llm=self.repairer.llm,
                 reviewer=FallbackLLM([self.llm(cm) for cm in others]) if others else None,
@@ -1004,6 +1142,12 @@ class ResearchRun:
         self._evidence_cache: dict[str, frozenset] = {}   # candidate id -> evidence datasets
         self.current_round = 0
         self.max_rounds = None
+        # continuous flow: screened repairs of a round opened mid-batch, waiting for a slot
+        self._ready: list[tuple[tuple, CandidateRecord, dict]] = []
+        self._evolved: set[int] = set()    # rounds whose Strategy Evolution ran
+        self._rechecked: set[int] = set()  # rounds whose mid-run recheck ran
+        self._rechecked_at: dict[str, float] = {}   # candidate id -> clock of its last recheck
+        self._recheck_job: dict | None = None       # a background recheck: rows, thread, raws
         self.dropped_on_stop: list[str] = []   # screened alphas not sent to BRAIN after Ctrl-C
         self.resumed: list[dict] = []
         self.power_pool: list[dict] = []   # Power Pool candidates this run (recorded only)
@@ -1023,6 +1167,14 @@ class ResearchRun:
         # root waves (strong: breadth/recipe blends; grid: factor neutralizations)
         self.scan_log: dict = {"outcomes": []}
         self.scan_used = 0
+        # planned scans waiting for an idle BRAIN slot (owner 2026-12-01: run
+        # rs20261201104715's scan phase held the first round back ~80 minutes)
+        self.scan_queue: list[tuple[tuple, CandidateRecord]] = []
+        self.scan_planned = 0
+        self._scan_in_flight = 0
+        # scans a batch stopped waiting for: still running on BRAIN (or not yet sent), taken
+        # first by the next batch, which resumes them without a new submission
+        self.scan_running: list[tuple[tuple, CandidateRecord]] = []
         self.root_log: list[dict] = []
         self.warm_started = self._warm_start()
         self.region_sims, self.run_regions = self._pick_regions()
@@ -1096,12 +1248,20 @@ class ResearchRun:
         """The arm a candidate in memory belongs to in this run: its own arm when that still
         exists, else the same (dataset, region, model, delay) under the current prompt
         version, so a prompt version bump (gen-v3 -> gen-v4) or a Strategy version from an
-        earlier run does not orphan its outcomes and open repairs. None = no such arm."""
+        earlier run does not orphan its outcomes and open repairs. None = no such arm, and
+        always for an alpha of the other track (Power Pool alphas in a regular run, regular
+        ones in a theme run): judged by other rules, they would mislead the Director."""
+        if not self._same_track(c):
+            return None
         key = (c.dataset, c.region, c.prompt_version, model, c.delay)
         if key in self.arms:
             return key
         key = (c.dataset, c.region, self.generator_config.prompt_version, model, c.delay)
         return key if key in self.arms else None
+
+    def _same_track(self, c: CandidateRecord) -> bool:
+        """``c`` is made for this run's track (Power Pool in a theme run, else regular)."""
+        return c.track == (POWER_POOL if self.theme is not None else None)
 
     def _warm_start(self, only: set | None = None, outcomes: list[dict] | None = None) -> int:
         """Credit the Director with every decided alpha in memory, counted the way a run
@@ -1202,6 +1362,12 @@ class ResearchRun:
         regions = list(dict.fromkeys(k[1] for k in self.arms))
         seen = self.memory.simulations_by_region(self.agents.region_balance_since)
         counts = {r: seen.get(r, {}).get("simulations", 0) for r in regions}
+        if self.theme is not None:   # theme runs stay in the theme's markets (no rotation)
+            left = self.theme.days_left()
+            self._emit(f"--- Power Pool theme run: {self.theme.name} in "
+                       f"{', '.join(regions)}"
+                       + (f", {left} day(s) left" if left is not None else ""))
+            return counts, None
         k = self.agents.regions_per_run
         if k is None or k >= len(regions):
             return counts, None
@@ -1288,11 +1454,17 @@ class ResearchRun:
         gen.scanned = signal_search.scan_lines(
             signal_search.scan_results(outcomes, region, delay),
             self.catalog_of(region, delay)[1] or {}, plan.dataset, scan_cfg,
-            known=set(fields) if fields else None)
+            known=set(fields) if fields else None,
+            mirrors=self.pipeline.config.repair.sign_mirrors(region))
+        gen.scan_mirrors = self.pipeline.config.repair.sign_mirrors(region)
         gen.failures = arm_failures(outcomes, plan.dataset, region, delay,
                                     max(gen.config.history_in_prompt, 4))
         gen.unused_ops = self.unused_ops
-        bar = bar_text(self.seen_limits.get((plan.settings.region, plan.settings.delay), {}))
+        seen = self.seen_limits.get((plan.settings.region, plan.settings.delay), {})
+        if self.theme is not None:   # BRAIN's regular-alpha limits do not apply to Power Pool
+            relaxed = set(self.pipeline.config.for_track(POWER_POOL).gates.brain_checks_ignored)
+            seen = {c: v for c, v in seen.items() if c not in relaxed}
+        bar = bar_text(seen)
         bar = (f"- BRAIN's bar in this market ({plan.settings.region} delay "
                f"{plan.settings.delay}, from its checks on our alphas): {bar}.") if bar else None
         parts = [p for p in (bar, notes, plan.guidance) if p]
@@ -1531,7 +1703,7 @@ class ResearchRun:
         its usable Sharpe is near the bar, 'grid' when it has some signal. Returns the
         report item, or None when the alpha is not such a root."""
         mirrors = self.pipeline.config.repair.sign_mirrors(cand.region)
-        bar = self._market_bar(cand.region, cand.delay)
+        bar = self._root_bar(cand, decision, result)
         kind, why = signal_search.root_kind(cand, result, bar, mirrors, self.agents.root_waves)
         if kind is None:
             return None
@@ -1568,6 +1740,7 @@ class ResearchRun:
             return
         outcomes = self.memory.candidate_outcomes()
         parents = {row["candidate"].parent_id for row in outcomes}
+        waved = {w["parent"][0].candidate_id for w in self.waves.values()}
         models = arm_models(outcomes, self.memory.critic_reviews())
         rows = []
         for row in outcomes:
@@ -1577,9 +1750,10 @@ class ResearchRun:
                 continue
             if self.run_regions is not None and c.region not in self.run_regions:
                 continue
+            if c.candidate_id in waved:
+                continue   # a resumed repair wave already has it (its children not stored yet)
             mirrors = self.pipeline.config.repair.sign_mirrors(c.region)
-            kind, _ = signal_search.root_kind(c, r, self._market_bar(c.region, c.delay),
-                                              mirrors, cfg)
+            kind, _ = signal_search.root_kind(c, r, self._root_bar(c, d, r), mirrors, cfg)
             if kind is None:
                 continue
             strength = signal_search.usable_sharpe(r, mirrors) or 0.0
@@ -1591,7 +1765,8 @@ class ResearchRun:
                 break
             c = row["candidate"]
             key = (self._arm_of(c, models.get(c.candidate_id))
-                   or self._market_arm(c.region, c.delay, c.dataset))
+                   or (self._market_arm(c.region, c.delay, c.dataset)
+                       if self._same_track(c) else None))
             if key is None or not self._repair_ok(key):
                 continue
             item = self._root_wave(key, c, row["decision"], row["result"])
@@ -1600,9 +1775,12 @@ class ResearchRun:
                 started += 1
 
     def _field_scan(self) -> None:
-        """Field scan at the run's start (signal_search.py part 1): simple single-field
-        alphas in each of this run's markets, simulated together, no model call; they do not
-        count against --max-simulations and never credit the Director."""
+        """Plan the field scan at the run's start (signal_search.py part 1): simple
+        single-field alphas in each of this run's markets, no model call. They wait in
+        ``scan_queue`` and fill BRAIN slots the rounds leave idle (``_flush``), so they never
+        hold a round back; they do not count against --max-simulations and never credit the
+        Director. Scans not run by the end of the run are dropped (the next run picks
+        again)."""
         cfg = self.agents.field_scan
         if not cfg.enabled or not cfg.per_region:
             return
@@ -1635,6 +1813,7 @@ class ResearchRun:
                         universe=st.universe, delay=delay, decay=st.decay,
                         neutralization=st.neutralization, truncation=st.truncation,
                         start_date=st.start_date, end_date=st.end_date, dataset=ds,
+                        max_trade=st.max_trade, track=st.track,
                         family=ds, generation=0, lever=signal_search.SCAN_LEVER,
                         model=signal_search.SCAN_MODEL, prompt_version=signal_search.SCAN_PROMPT,
                         hypothesis=(f"{signal_search.scan_tag(f)} Field scan: {f} ({ds}) "
@@ -1648,16 +1827,31 @@ class ResearchRun:
                     n += 1
         if not planned:
             return
-        by_region = Counter(c.region for _, c in planned)
-        self._emit(f"--- field scan: {len(planned)} single-field alphas ("
-                   + ", ".join(f"{r} {n}" for r, n in sorted(by_region.items()))
-                   + "), no model calls")
+        # interleave markets so every market's scans start early
+        by_market: dict[str, list] = {}
         for key, cand in planned:
-            self._simulate(key, cand, self.scan_log, credit=False)
-        self._flush()
-        done = [o for o in self.scan_log["outcomes"]]
-        strong = [o for o in done if o.get("root_wave")]
-        self._emit(f"--- field scan done: {len(done)} decided, {len(strong)} got a root wave")
+            by_market.setdefault(cand.region, []).append((key, cand))
+        while any(by_market.values()):
+            for region in sorted(by_market):
+                if by_market[region]:
+                    self.scan_queue.append(by_market[region].pop(0))
+        self.scan_planned = len(self.scan_queue)
+        by_region = Counter(c.region for _, c in self.scan_queue)
+        self._emit(f"--- field scan: {len(self.scan_queue)} single-field alphas ("
+                   + ", ".join(f"{r} {n}" for r, n in sorted(by_region.items()))
+                   + "), no model calls; they fill BRAIN slots the rounds leave idle")
+
+    def _take_scans(self, n: int) -> list[tuple[tuple, CandidateRecord]]:
+        """Up to ``n`` planned scans for idle BRAIN slots (none after a stop by hand)."""
+        if n <= 0 or self.stop_requested:
+            return []
+        pool = self.scan_running + self.scan_queue
+        taken = pool[:n]
+        k = min(len(taken), len(self.scan_running))
+        self.scan_running = self.scan_running[k:]
+        self.scan_queue = self.scan_queue[len(taken) - k:]
+        self._scan_in_flight += len(taken)
+        return taken
 
     def _reevaluate(self) -> None:
         """Rejected alphas a lever can now address get a new decision from their stored
@@ -1684,6 +1878,68 @@ class ResearchRun:
         except Exception as exc:  # a lookup that goes wrong never stops the run
             self._emit(f"  rechecking pending alphas failed: {exc}")
             return
+        now = self._clock()
+        self._rechecked_at.update({o.candidate_id: now for o in outs})
+        self._rechecked_at.update({cid: now for cid in still})
+        self._handle_rechecked(outs, still, start_waves)
+
+    def _start_background_recheck(self) -> None:
+        """Mid-run recheck (owner 2026-12-01): the pending alphas not rechecked in the last
+        ``repair.recheck_min_minutes`` are polled on worker threads, all at once, while the
+        batch goes on; ``_drain_rechecks`` decides them on this thread once the polls are
+        in. A client that cannot poll concurrently is rechecked here and now (as before)."""
+        if self._recheck_job is not None:
+            return
+        gap = self.agents.recheck_min_minutes * 60.0
+        now = self._clock()
+        try:
+            rows = [row for row in self.pipeline.recheck_targets()
+                    if now - self._rechecked_at.get(row[0].candidate_id, -1e18) >= gap]
+        except Exception as exc:  # a lookup that goes wrong never stops the run
+            self._emit(f"  rechecking pending alphas failed: {exc}")
+            return
+        if not rows:
+            return
+        for row in rows:
+            self._rechecked_at[row[0].candidate_id] = now
+        if not getattr(self.client, "concurrent_polls", False):
+            raws = self.pipeline.simulator.poll_many([r.brain_sim_id for _, _, r in rows])
+            self._settle_recheck(rows, raws)
+            return
+        job = {"rows": rows, "raws": None}
+
+        def work():
+            job["raws"] = self.pipeline.simulator.poll_many(
+                [r.brain_sim_id for _, _, r in rows])
+        job["thread"] = threading.Thread(target=work, daemon=True, name="brain-recheck")
+        self._recheck_job = job
+        job["thread"].start()
+        self._emit(f"--- rechecking {len(rows)} pending alpha(s) in the background "
+                   f"(BRAIN's late checks)")
+
+    def _drain_rechecks(self, wait: float = 0.0) -> None:
+        """Decide a background recheck whose polls are in (waiting up to ``wait`` s)."""
+        job = self._recheck_job
+        if job is None:
+            return
+        job["thread"].join(wait)
+        if job["thread"].is_alive():
+            return
+        self._recheck_job = None
+        self._settle_recheck(job["rows"], job["raws"] or {})
+
+    def _settle_recheck(self, rows: list, raws: dict) -> None:
+        try:
+            outs, still = self.pipeline.recheck_settle(rows, raws)
+        except BrainLoginRequired:
+            raise
+        except Exception as exc:
+            self._emit(f"  rechecking pending alphas failed: {exc}")
+            return
+        self._handle_rechecked(outs, still, True)
+
+    def _handle_rechecked(self, outs: list, still: list, start_waves: bool) -> None:
+        """Director credit and repair waves for rechecked alphas, and the console line."""
         models = arm_models(self.memory.candidate_outcomes(), self.memory.critic_reviews()) \
             if outs else {}
         for o in outs:
@@ -1776,6 +2032,12 @@ class ResearchRun:
             self._emit(f"--- recovered {len(self.recovered)} result(s) BRAIN finished after "
                        f"an earlier run stopped waiting: {got}"
                        + (f"; {still} not ready yet" if still else ""))
+
+    def _root_bar(self, cand: CandidateRecord, decision, result) -> float:
+        """The Sharpe bar a root is judged against: its decision's own Sharpe gate
+        (feasibility.sharpe_bar; 1.0 for a Power Pool alpha), else the market's bar."""
+        return (feasibility.sharpe_bar(decision, result) if decision is not None else None) \
+            or self._market_bar(cand.region, cand.delay)
 
     def _market_bar(self, region: str, delay: int) -> float:
         return (self.seen_limits.get((region, delay), {}).get("LOW_SHARPE")
@@ -1908,7 +2170,8 @@ class ResearchRun:
                 name, new_id = spec.from_memory, f"{spec.from_memory}_seed"
             else:
                 st = spec.settings
-                digest = hashlib.sha256(f"{spec.expression}|{st}".encode()).hexdigest()[:8]
+                digest = hashlib.sha256(f"{spec.expression}|{_seed_repr(st)}".encode()
+                                        ).hexdigest()[:8]
                 name = new_id = f"seed_{digest}"
                 orig = CandidateRecord(
                     candidate_id=new_id, expression=spec.expression, region=st.region,
@@ -1931,7 +2194,9 @@ class ResearchRun:
             arm = self.arms[key].settings
             cand = dataclasses.replace(orig, candidate_id=new_id, start_date=arm.start_date,
                                        end_date=arm.end_date, parent_id=None, generation=0,
-                                       lever=None, prompt_version=key[2], model=key[3])
+                                       lever=None, prompt_version=key[2], model=key[3],
+                                       track=arm.track,
+                                       max_trade=arm.max_trade or orig.max_trade)
             if self.memory.has_result_for_hash(experiment_hash(cand)):
                 self.seed_notes.append({"seed": name, "candidate_id": new_id,
                                         "status": "same experiment already simulated (same "
@@ -2034,8 +2299,15 @@ class ResearchRun:
         cfg = self.agents.lessons
         if not cfg.after_every_batch:
             return None
+        if self.theme is not None:
+            # lessons are for regular runs' Generator and Repair Agent; a theme run's
+            # Generator reads the Power Pool lessons of generator.yaml instead
+            self._emit("--- lessons: not written in a Power Pool theme run")
+            return {"written": 0, "source": None,
+                    "notes": ["Power Pool theme run: lessons are for regular runs"],
+                    "lessons": []}
         llm = self.fallback(self.models.strategy) if cfg.use_model and use_model else None
-        args = (self.memory.candidate_outcomes(), self.spec,
+        args = (power_pool.regular_outcomes(self.memory.candidate_outcomes()), self.spec,
                 lambda region, delay: self.catalog_of(region, delay)[1], cfg)
         try:
             out = learn(*args, llm=llm, context=self.ctx,
@@ -2077,7 +2349,11 @@ class ResearchRun:
             return self.report()
         idle = 0
         self._mark_progress()   # the loop guard counts from the first round
-        for r in range(1, rounds + 1):
+        # a round may open inside a running batch (director.continuous), so the next round
+        # is always the one after the latest opened
+        while self.current_round < rounds:
+            self._drain_rechecks()
+            r = self.current_round + 1
             if self.sims_used >= self.budget.max_simulations:
                 self.stop_reason = "simulation budget used up"
                 break
@@ -2093,9 +2369,7 @@ class ResearchRun:
                 self.stop_reason = why
                 break
             try:
-                every = self.agents.recheck_every_rounds
-                if every and r > 1 and (r - 1) % every == 0:
-                    self._recheck_pending(start_waves=True)
+                self._recheck_due(r)
                 self._round(r)
             except LLMUnavailable as exc:  # budget used up, or the model failed
                 self.stop_reason = str(exc)
@@ -2125,15 +2399,129 @@ class ResearchRun:
             if limit is not None and idle >= limit:
                 self.stop_reason = f"{idle} round(s) in a row sent no alpha to BRAIN"
                 break
-            if self.strategist.due(r):
-                try:
-                    self._evolve(r)
-                except LLMUnavailable as exc:  # budget used up, or the model failed
-                    self.stop_reason = str(exc)
-                    break
-        else:
-            self.stop_reason = self.stop_reason or f"completed {rounds} rounds"
+            if not self._evolve_due(self.current_round):
+                break
+        if not self.stop_reason:
+            self.stop_reason = f"completed {self.current_round} rounds"
+        self._finish_scans()
+        self._drain_rechecks(wait=RECHECK_FINAL_WAIT_SECONDS)
         return self.report()
+
+    def _finish_scans(self, until: float | None = None) -> None:
+        """Field scans the rounds left no idle slot for run after the last round, so the
+        next run's Generator and root waves have them (not after a stop by hand, a lost
+        login or BRAIN's daily limit). Root waves they start wait for the next run.
+        ``until`` (clock time): only scans started before then (while every generator model
+        is paused on a rate limit, BRAIN takes scans instead of sitting idle)."""
+        left = len(self.scan_running) + len(self.scan_queue)
+        if not left or self.stop_requested or self.stop_reason and any(
+                w in self.stop_reason for w in ("login", "limit", "quota")):
+            return
+        if until is None:
+            self._emit(f"--- field scan: {left} scans left, simulating them now")
+        batch = self._take_scans(self.max_concurrent)
+        meta = {c.candidate_id: k for k, c in batch}
+        self._in_flight += len(batch)
+
+        def on_outcome(cand, outcome) -> None:
+            key = meta.pop(cand.candidate_id)
+            self._in_flight -= 1
+            self._scan_in_flight -= 1
+            try:
+                self._after_simulation(key, cand, self.scan_log, False, outcome)
+            except LLMUnavailable:
+                pass
+
+        def more(free: int) -> list[CandidateRecord]:
+            # a freed slot takes the next scan at once: BRAIN stays full until none is left
+            if until is not None and self._clock() >= until:
+                return []
+            got = self._take_scans(free)
+            meta.update({c.candidate_id: k for k, c in got})
+            self._in_flight += len(got)
+            return [c for _, c in got]
+
+        try:
+            self.pipeline.process_many([c for _, c in batch], on_outcome=on_outcome, more=more)
+        except (BrainLoginRequired, SimulationQuotaExhausted) as exc:
+            self.stop_reason = f"{self.stop_reason}; field scan stopped: {exc}"
+        finally:
+            self._in_flight = 0
+            self._scan_in_flight = 0
+
+    def _recheck_due(self, r: int) -> None:
+        """Mid-run recheck of BRAIN's late checks before round ``r`` (every
+        ``repair.recheck_every_rounds``), once per round."""
+        every = self.agents.recheck_every_rounds
+        if every and r > 1 and (r - 1) % every == 0 and r not in self._rechecked:
+            self._rechecked.add(r)
+            self._start_background_recheck()
+
+    def _evolve_due(self, r: int) -> bool:
+        """Strategy Evolution after round ``r`` when due, once per round. False when it
+        stopped the run (model budget used up, or the model failed)."""
+        if r < 1 or r in self._evolved or not self.strategist.due(r):
+            return True
+        self._evolved.add(r)
+        try:
+            self._evolve(r)
+        except LLMUnavailable as exc:
+            self.stop_reason = str(exc)
+            return False
+        return True
+
+    def _advance_round(self) -> bool:
+        """Continuous flow: open the next round inside the running batch when a freed slot
+        finds the current round's new alphas all generated. Same order as ``_round``:
+        Strategy Evolution due after the round just finished, the recheck due before the
+        new one, its queued repairs first (screened now, waiting in ``_ready``), then the
+        Director's allocation for the rest; the caller generates the arms. False when no
+        round opens (rounds or budget used up, a stop, a guard)."""
+        if not self.agents.continuous or self.stop_requested or self.stop_reason:
+            return False
+        if self.max_rounds is None or self.current_round >= self.max_rounds:
+            return False
+        if self._committed() >= self.budget.max_simulations or self._stalled():
+            return False
+        if not self._live_arms() and not any(self.repair_queue.values()):
+            # every generator model is down or paused and no repair waits: an empty round
+            # would only spend the round count (run rs20261201161420 opened rounds 5 and 6
+            # with nothing); freed slots go to field scans, the next round opens when a
+            # model is back
+            return False
+        for name in ("login_stop", "quota_stop"):
+            check = getattr(self.client, name, None)
+            if check is not None and (why := check()):
+                self.stop_reason = why
+                return False
+        if not self._evolve_due(self.current_round):
+            return False
+        r = self.current_round + 1
+        self._recheck_due(r)
+        self._round_waves = 0
+        self.current_round = r
+        self._refresh_dead()
+        slots = min(self.budget.per_round, self.budget.max_simulations - self._committed())
+        entry = {"round": r, "arms": [], "opened_mid_batch": True}
+        self.log.append(entry)
+        cap = math.ceil(slots * self.agents.repair.max_share_per_round)
+        first = self._take_repairs(min(cap, slots))
+        n_rep = 0
+        for key, cands in first.items():
+            arm_log = {"arm": arm_label(key), "slots": len(cands), "repairs_first": True}
+            entry["arms"].append(arm_log)
+            go = self._screen(key, cands, {}, arm_log)
+            self._ready += [(key, c, arm_log) for c in go]
+            n_rep += len(cands)
+        slots -= n_rep
+        live = self._live_arms()
+        alloc = self._allocate(slots, live) if slots > 0 and live else {}
+        entry["allocation"] = {arm_label(k): n for k, n in alloc.items()}
+        self._emit(f"--- round {r} (opened as slots free): "
+                   f"{f'{n_rep} repair(s), then ' if n_rep else ''}{slots} new: "
+                   f"{_slots_text(alloc) or 'none'}")
+        self._set_fresh(r, alloc, entry, "")
+        return bool(self._ready or self._fresh_left)
 
     def _take_repairs(self, cap: int) -> dict[tuple, list[CandidateRecord]]:
         """Up to ``cap`` queued repairs as whole waves (at most ``repair.waves_per_round``),
@@ -2212,8 +2600,13 @@ class ResearchRun:
             # every generator model left is paused on a rate limit: wait it out, then
             # allocate this round's new alphas again
             self._emit(f"--- every generator model is paused on a rate limit; waiting "
-                       f"{wait:.0f}s")
-            self._sleep(wait)
+                       f"{wait:.0f}s" + (" (field scans run meanwhile)"
+                                         if self.scan_queue or self.scan_running else ""))
+            until = self._clock() + wait
+            self._finish_scans(until=until)
+            self._drain_rechecks()
+            if (rest := until - self._clock()) > 0:
+                self._sleep(rest)
             live = self._live_arms()
             alloc = self._allocate(slots, live) if slots > 0 and live else {}
             entry["allocation"] = {arm_label(k): n for k, n in alloc.items()}
@@ -2223,6 +2616,8 @@ class ResearchRun:
                 f"{m}: {why}" for m, why in {**self.counter.down, **self.no_fit}.items())
             return
         lost, emptied = self._run_fresh()
+        if self.agents.continuous:
+            return   # the running batch fills slots as they free (_advance_round)
         passes = 0
         # every pass for lost slots follows a model leaving the live arms (down, or no
         # prompt fits), so the loop ends; the cap is a guard against a slot that is lost
@@ -2309,9 +2704,13 @@ class ResearchRun:
         (a flush started by one arm may take later arms early, see ``_fresh_for_freed``).
         Returns (slots lost to a down generator model, slots emptied by the generator,
         Pre-Filter or Critic), counting arms taken mid-batch."""
-        r, entry, tag, index = self._fresh_ctx
         lost = emptied = 0
         while self._fresh_left and not self._stalled():
+            if self._committed() >= self.budget.max_simulations:
+                self.stop_reason = self.stop_reason or "simulation budget used up"
+                break
+            # read each time: a running batch may have opened a later round (continuous)
+            r, entry, tag, index = self._fresh_ctx
             key = next(iter(self._fresh_left))
             n = self._fresh_left.pop(key)   # popped first: a flush inside may take others
             if not self.counter.is_up(key[3]):  # went down or paused earlier in this pass
@@ -2340,11 +2739,18 @@ class ResearchRun:
         out: list[tuple[tuple, CandidateRecord, dict]] = []
         if not self.agents.fresh_fill_freed_slots:
             return out
-        r, entry, tag, index = self._fresh_ctx
-        while len(out) < room and self._fresh_left and not self._stalled():
+        while len(out) < room and not self._stalled():
             left = budget - len(out)     # simulations the budget still allows
             if left <= 0:
                 break
+            if self._ready:   # repairs of a round opened mid-batch go first
+                out.append(self._ready.pop(0))
+                continue
+            if not self._fresh_left and not self._advance_round():
+                break
+            if not self._fresh_left:
+                continue
+            r, entry, tag, index = self._fresh_ctx
             key = next(iter(self._fresh_left))
             n = self._fresh_left.pop(key)
             if not self.counter.is_up(key[3]):
@@ -2539,11 +2945,63 @@ class ResearchRun:
         log["critic_dropped"] = [[c.candidate_id, why] for c, why in rv.dropped]
         log["revised"] = [c.candidate_id for c in rv.to_simulate if c.lever == "critic_revision"]
         log["outcomes"] = []
-        going = {c.candidate_id for c in rv.to_simulate}
+        to_simulate = self._power_pool_fit(list(rv.to_simulate), pf.kept, log)
+        going = {c.candidate_id for c in to_simulate}
         for c in batch:   # wave children the Pre-Filter or Critic stopped
             if c.candidate_id in self.wave_of and c.candidate_id not in going:
                 self._wave_done(c.candidate_id)
-        return list(rv.to_simulate)
+        return to_simulate
+
+    def _power_pool_report(self) -> dict | None:
+        """Theme runs: the theme and every Power Pool accept in memory in the plan's
+        regions (``this_run`` marks this run's), with the description to paste at
+        submission (``power_pool.description_text``)."""
+        if self.theme is None:
+            return None
+        regions = {k[1] for k in self.arms}
+        accepts = []
+        for o in self.memory.candidate_outcomes():
+            c, d, r = o["candidate"], o["decision"], o["result"]
+            if c.track != POWER_POOL or c.region not in regions \
+                    or not power_pool.is_power_pool_accept(d):
+                continue
+            text = power_pool.description_text(c.hypothesis)
+            accepts.append({"candidate_id": c.candidate_id,
+                            "this_run": c.candidate_id in self._run_ids,
+                            "brain_alpha_id": power_pool.brain_alpha_id(r) if r else None,
+                            "sharpe": r.sharpe if r else None,
+                            "regular_too": any("[Power Pool + Regular]" in x for x in d.reasons),
+                            "description": text,
+                            "description_problems": power_pool.description_problems(text)})
+        return {"theme": self.theme.name,
+                "ends": self.theme.ends.isoformat() if self.theme.ends else None,
+                "days_left": self.theme.days_left(), "notes": self.theme.notes,
+                "accepts": accepts}
+
+    def _power_pool_fit(self, going: list[CandidateRecord], kept: list[CandidateRecord],
+                        log: dict) -> list[CandidateRecord]:
+        """Power Pool alphas must fit BRAIN's shape (<= 8 operators, <= 3 data fields:
+        ``power_pool.shape_problems``) before they reach BRAIN, whichever agent wrote them.
+        A Critic revision that broke the shape gives way to the original it revised when
+        that one fits; anything else that does not fit is dropped (``power_pool_dropped``)."""
+        by_id = {c.candidate_id: c for c in kept}
+        out, dropped = [], []
+        for c in going:
+            fields = catalog_for(self._mtyped, self._typed, c.region, c.delay)
+            problems = power_pool.shape_problems(c, self.spec, fields)
+            if not problems:
+                out.append(c)
+                continue
+            orig = by_id.get(c.parent_id) if c.lever == "critic_revision" else None
+            if orig is not None and not power_pool.shape_problems(orig, self.spec, fields):
+                out.append(orig)
+                dropped.append([c.candidate_id, "revision breaks the Power Pool shape ("
+                                + "; ".join(problems) + "): original simulated"])
+                continue
+            dropped.append([c.candidate_id, "; ".join(problems)])
+        if dropped:
+            log["power_pool_dropped"] = dropped
+        return out
 
     def _record_reviews(self, key: tuple, critic_model: str | None, role: str,
                         reviews: dict) -> None:
@@ -2557,7 +3015,8 @@ class ResearchRun:
     def _committed(self) -> int:
         """Simulations used plus alphas queued for or running on BRAIN: what the budget
         checks count."""
-        return self.sims_used + len(self.sim_queue) + len(self.fill_queue) + self._in_flight
+        return (self.sims_used + len(self.sim_queue) + len(self.fill_queue) + self._in_flight
+                - self._scan_in_flight)
 
     def _simulate(self, key: tuple, cand: CandidateRecord, log: dict, *,
                   credit: bool = True) -> None:
@@ -2584,8 +3043,12 @@ class ResearchRun:
             self.dropped_on_stop += [c.candidate_id for _, c, _, _ in queued]
             self._emit(f"--- stopping: {len(queued)} screened alpha(s) not sent to BRAIN")
             return
+        # idle slots of this batch go to planned field scans
+        scans = self._take_scans(self.max_concurrent - len(queued))
+        queued += [(k, c, self.scan_log, False) for k, c in scans]
         if len(queued) > 1:
-            self._emit(f"--- BRAIN: simulating {len(queued)} alphas together")
+            extra = f" ({len(scans)} field scans)" if scans else ""
+            self._emit(f"--- BRAIN: simulating {len(queued)} alphas together{extra}")
         meta = {c.candidate_id: (key, c, log, credit) for key, c, log, credit in queued}
         failures: list[Exception] = []
         self._in_flight = len(queued)
@@ -2593,6 +3056,8 @@ class ResearchRun:
         def on_outcome(cand: CandidateRecord, outcome) -> None:
             key, c, log, credit = meta.pop(cand.candidate_id)
             self._in_flight -= 1
+            if c.lever == signal_search.SCAN_LEVER:
+                self._scan_in_flight -= 1
             try:
                 self._after_simulation(key, c, log, credit, outcome)
             except LLMUnavailable as exc:
@@ -2610,20 +3075,40 @@ class ResearchRun:
                 self._mark_progress()
             for key, c, log in added:
                 meta[c.candidate_id] = (key, c, log, True)
-            self._in_flight += len(added)
-            return [c for _, c, _ in added]
+            # slots still free while this batch's own alphas run take field scans; once
+            # only scans are left the batch is not extended (it would never end)
+            scans = []
+            if any(c.lever != signal_search.SCAN_LEVER for _, c, _, _ in meta.values()):
+                scans = self._take_scans(free - len(added))
+            for key, c in scans:
+                meta[c.candidate_id] = (key, c, self.scan_log, False)
+            self._in_flight += len(added) + len(scans)
+            return [c for _, c, _ in added] + [c for _, c in scans]
+
+        def on_detach(cands: list[CandidateRecord]) -> None:
+            # only field scans are left: the batch ends, they keep running on BRAIN and the
+            # next batch resumes them (BRAIN does not sit idle behind a slow scan)
+            for c in cands:
+                key = meta.pop(c.candidate_id)[0]
+                self._in_flight -= 1
+                self._scan_in_flight -= 1
+                self.scan_running.append((key, c))
 
         try:
             self.pipeline.process_many([c for _, c, _, _ in queued], on_outcome=on_outcome,
-                                       more=more)
+                                       more=more,
+                                       detach=lambda c: c.lever == signal_search.SCAN_LEVER,
+                                       on_detach=on_detach)
         finally:
             self._in_flight = 0
+            self._scan_in_flight = 0
         if failures:
             raise failures[0]
 
     def _top_up(self, free: int) -> list[tuple[tuple, CandidateRecord, dict]]:
         """Ready repair waves for ``free`` freed BRAIN slots (whole waves when they fit),
         screened like any repair, within the simulation budget: (arm, alpha, arm log)."""
+        self._drain_rechecks()
         cap = min(free, self.budget.max_simulations - self._committed() + len(self.fill_queue))
         if cap <= 0:
             return []
@@ -2711,6 +3196,7 @@ class ResearchRun:
                 self.region_fresh[cand.region] += 1
         item = {"candidate_id": cand.candidate_id, "decision": outcome.decision,
                 "failure_class": outcome.failure_class}
+        self._run_ids.add(cand.candidate_id)
         log["outcomes"].append(item)
         rec = outcome.decision_record
         if rec is not None and any(r.startswith(power_pool.PREFIX) for r in rec.reasons):
@@ -2893,9 +3379,15 @@ class ResearchRun:
             "simulations_used": self.sims_used,
             # signal search (signal_search.py): field scans (not in simulations_used) and
             # root waves (strong roots: blends; some signal: factor neutralization grid)
-            "field_scan": {"simulations": self.scan_used,
+            "field_scan": {"planned": self.scan_planned, "simulations": self.scan_used,
+                           "not_run": len(self.scan_queue),
+                           "left_running_on_brain": [c.candidate_id
+                                                     for _, c in self.scan_running],
                            "outcomes": self.scan_log["outcomes"]},
             "root_waves": self.root_log,
+            # economic review of rule-built blends: who reviews, and the generators left out
+            "blend_check": {"reviewers": self.blend_reviewers,
+                            "top_generators_excluded": self.top_generators},
             "max_concurrent": self.max_concurrent,
             "model_calls": self.counter.calls,
             "model_calls_by_model": dict(self.counter.by_model),
@@ -2918,6 +3410,7 @@ class ResearchRun:
             "warm_start_outcomes": self.warm_started,
             "pool_size": self.pipeline.pool.count(),
             "regions_this_run": self.run_regions,   # None = every region (no rotation)
+            "power_pool": self._power_pool_report(),
             "simulations_by_region": dict(self.region_sims),
             "designed_arms": list(self.designed),
             "blend_flags": list(self.blend_flags),   # since region_balance_since

@@ -41,10 +41,12 @@ import yaml
 
 from .config import ConfigError
 from .fastexpr import (GROUP_PARAMS, Analysis, Assign, Binary, Call, ComplexityLimits,
-                       FastExprSpec, FastExprError, Name, Num, Unary, analyze, catalog, parse)
+                       FastExprSpec, FastExprError, Name, Num, Unary, analyze, catalog, parse,
+                       power_pool_shape)
 from .llm import LLMClient
-from .schemas import (GROUP_NEUTRALIZATIONS, CandidateRecord, SchemaError, experiment_hash,
-                      neutralizations_for)
+from .power_pool import DESCRIPTION_LABELS as POWER_POOL_LABELS, description_problems
+from .schemas import (GROUP_NEUTRALIZATIONS, MAX_TRADE_VALUES, POWER_POOL, TRACKS,
+                      CandidateRecord, SchemaError, experiment_hash, neutralizations_for)
 
 
 class GenerationError(RuntimeError):
@@ -88,6 +90,10 @@ class GeneratorConfig:
     # arm's dataset ("analyst", "pv", ...); "all" goes to every arm
     category_lessons: tuple[tuple[str, str], ...] = ()
     region_lessons: tuple[tuple[str, str], ...] = ()     # region -> text (BRAIN region guides)
+    # lessons for Power Pool alphas ("all" and per region), shown instead of the category
+    # lessons and the Lesson Writer's ones, which come from regular alphas (blends) and
+    # would push a 3-field alpha the wrong way (owner 2026-12-02)
+    power_pool_lessons: tuple[tuple[str, str], ...] = ()
     # heavily used fields (crowding.heavy_alphas, owner 2026-11-25): at least this many BRAIN
     # alphas use the field, whatever its dataset's other fields do. Unlike crowded fields
     # they stay in their place in the list (in USA every option8 field is over 500, so
@@ -163,6 +169,7 @@ def load_generator_config(path: str | Path) -> GeneratorConfig:
         **_cfg_crowding(g.get("crowding")),
         category_lessons=_cfg_lessons(g.get("category_lessons")),
         region_lessons=_cfg_lessons(g.get("region_lessons"), "region_lessons"),
+        power_pool_lessons=_cfg_lessons(g.get("power_pool_lessons"), "power_pool_lessons"),
         **_cfg_structure(g.get("structure")),
         **_cfg_blend(g.get("blend")),
         history_in_prompt=_cfg_int(g, "history_in_prompt") if "history_in_prompt" in g else 0,
@@ -323,6 +330,17 @@ def lessons_for(config: "GeneratorConfig", category: str | None,
     return [t for t in (parts[::-1] if specific_first else parts) if t]
 
 
+def power_pool_lessons_for(config: "GeneratorConfig", region: str | None) -> list[str]:
+    """Lessons for a Power Pool arm: the Power Pool ones for this region, then for every
+    arm, then the region's own guide (``region_lessons``: market facts such as costs that
+    hold for any alpha). Category lessons and learned lessons are left out: they come from
+    regular alphas and advise blends."""
+    pp, regions = dict(config.power_pool_lessons), dict(config.region_lessons)
+    parts = (pp.get(region) if region else None, pp.get("all"),
+             regions.get(region) if region else None)
+    return [t for t in parts if t]
+
+
 def _cfg_crowding(raw) -> dict:
     if raw is None:
         return {}
@@ -390,6 +408,8 @@ class GenerationSettings:
     start_date: date
     end_date: date
     dataset: str | None = None
+    max_trade: str | None = None   # BRAIN's maxTrade ("ON"/"OFF"); None = not sent
+    track: str | None = None       # None = regular alphas, "power_pool" = Power Pool alphas
 
     KEYS = ("region", "universe", "delay", "decay", "neutralization", "truncation",
             "start_date", "end_date")
@@ -400,16 +420,33 @@ class GenerationSettings:
         if missing:
             raise ConfigError(f"missing generation settings: {', '.join(missing)}")
         try:
-            return cls(
+            out = cls(
                 region=str(d["region"]), universe=str(d["universe"]),
                 delay=int(d["delay"]), decay=int(d["decay"]),
                 neutralization=str(d["neutralization"]), truncation=float(d["truncation"]),
                 start_date=date.fromisoformat(str(d["start_date"])),
                 end_date=date.fromisoformat(str(d["end_date"])),
                 dataset=None if d.get("dataset") is None else str(d["dataset"]),
+                max_trade=max_trade_value(d.get("max_trade")),
+                track=None if d.get("track") is None else str(d["track"]),
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"bad generation settings: {exc}") from exc
+        if out.max_trade is not None and out.max_trade not in MAX_TRADE_VALUES:
+            raise ConfigError(f"max_trade must be one of {list(MAX_TRADE_VALUES)}, "
+                              f"got {out.max_trade!r}")
+        if out.track is not None and out.track not in TRACKS:
+            raise ConfigError(f"track must be one of {list(TRACKS)}, got {out.track!r}")
+        return out
+
+
+def max_trade_value(v) -> str | None:
+    """BRAIN's maxTrade from a config value: YAML reads a bare ON/OFF as true/false."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return "ON" if v else "OFF"
+    return str(v).upper()
 
 
 @dataclass(frozen=True)
@@ -1015,12 +1052,15 @@ def build_system_prompt(spec: FastExprSpec, datafields: Collection[str] | None,
                         lessons: Sequence[str] = (),
                         partners: Sequence[tuple[str, float]] = (),
                         spotlight: Sequence[tuple[str, str]] = (),
-                        scanned: Sequence[tuple[str, float]] = ()) -> str:
+                        scanned: Sequence[tuple[str, float]] = (),
+                        scan_mirrors: bool = True, power_pool: bool = False) -> str:
     """``prod_failed``: {field: our alphas using it that failed BRAIN's PROD_CORRELATION}
     in this market (memory); those fields count as crowded too. ``dataset``: the arm's,
     listed first. ``partners``: (field of another dataset, best |Sharpe| of our alphas using
     it in this market), offered for blends. ``scanned``: (field, signed Sharpe of the field
-    alone in our field scan of this market, signal_search.py)."""
+    alone in our field scan of this market, signal_search.py). ``power_pool``: the alphas
+    are Power Pool alphas (<= 3 fields, one idea): no structure rule or blend partners, and
+    crowding is advice on the form, not a reason to add a second field."""
     lines = [
         "You are a quantitative researcher writing alpha expressions for the WorldQuant "
         "BRAIN platform, in the Fast Expression language.",
@@ -1116,17 +1156,24 @@ def build_system_prompt(spec: FastExprSpec, datafields: Collection[str] | None,
         ds_line = _datasets_line({*named, *shown, *explore}, meta)
         if ds_line:
             lines.append(ds_line)
-        if crowded & {*named, *shown, *explore}:
+        if power_pool and (crowded | heavy) & {*named, *shown, *explore}:
+            lines.append("crowded / heavily used = among the most used fields of its dataset, "
+                         "or one many BRAIN alphas already use: its plain level, change or "
+                         "ratio, ranked, is likely in production already. You may still build "
+                         "on it (production correlation is checked by BRAIN): prefer a less "
+                         "common transformation or a less used field of the same kind, and do "
+                         "not add an unrelated field just to dilute it.")
+        elif crowded & {*named, *shown, *explore}:
             lines.append("crowded = among the most used fields of its dataset, or one our own "
                          "alphas built on failed BRAIN's production-correlation check (the "
                          "idea is already in production). Crowded fields the task does not "
                          "name are listed last, if at all. If you use a crowded field, do not write its common form "
                          "(its plain level, change or ratio, ranked); combine or condition it "
                          "with less used fields so the result is a different idea.")
-        if heavy & {*named, *shown, *explore}:
+        if heavy & {*named, *shown, *explore} and not power_pool:
             lines.append(f"heavily used = at least {config.heavy_alphas} BRAIN alphas use the "
                          "field: usable as one part, never as the whole idea.")
-        if partners:
+        if partners and not power_pool:
             lines.append("Fields from other datasets that showed signal in our own alphas in "
                          "this market (best |Sharpe| of an alpha using them; a negative "
                          "Sharpe means that alpha had the direction backwards), good second "
@@ -1134,13 +1181,19 @@ def build_system_prompt(spec: FastExprSpec, datafields: Collection[str] | None,
                          + ", ".join(f"{_annotate(f, meta, config)} |Sharpe| {v:.2f}"
                                      for f, v in partners))
         if scanned:
+            sign = ("negative = the field works with the opposite sign"
+                    if scan_mirrors else
+                    "only positive results are listed: short selling is restricted in this "
+                    "market, so the opposite of a field that tested negative does not earn "
+                    "the mirror image")
             lines.append("Fields we simulated alone in this market (a plain rank of the field, "
-                         "group neutralization; Sharpe of that test, negative = the field "
-                         "works with the opposite sign). Measured signal worth building on or "
-                         "blending in; every listed field above stays usable: "
+                         f"group neutralization; Sharpe of that test, {sign}). Measured signal "
+                         + ("worth building on" if power_pool
+                            else "worth building on or blending in")
+                         + "; every listed field above stays usable: "
                          + ", ".join(f"{_annotate(f, meta, config)} Sharpe {v:+.2f}"
                                      for f, v in scanned))
-        if config.min_signal_sources is not None and meta:
+        if config.min_signal_sources is not None and meta and not power_pool:
             lines.append(
                 f"Every alpha must combine at least {config.min_signal_sources} independent "
                 "sources of information: distinct signal fields beyond the base fields, with "
@@ -1187,6 +1240,12 @@ _ALPHA_FORMAT = (
     '"neutralization_reason": "<one line; required for a factor neutralization or NONE>"}]}')
 
 
+_POWER_POOL_FORMAT = _ALPHA_FORMAT.replace(
+    '"hypothesis": "one sentence on how '
+    'this expression expresses the idea"',
+    '"hypothesis": "the submission description in the three-label form of <power_pool>"')
+
+
 def blend_count(k: int, share: float) -> int:
     """Alphas of a batch of ``k`` that must read two datasets: ``share`` of k, rounded half
     up (k = 2 at 0.25 gives 1, k = 1 gives 0)."""
@@ -1194,7 +1253,7 @@ def blend_count(k: int, share: float) -> int:
 
 
 def _generate_prompt(hypothesis: str, context: str | None, k: int, blends: int = 0,
-                     history: Sequence[str] = ()) -> str:
+                     history: Sequence[str] = (), power_pool: bool = False) -> str:
     ctx = f"<context>\n{context}\n</context>\n" if context else ""
     past = ""
     if history:
@@ -1219,7 +1278,37 @@ def _generate_prompt(hypothesis: str, context: str | None, k: int, blends: int =
         f"Write {k} distinct alpha expressions that test this hypothesis. Vary the datafields, "
         "the transformation, the window lengths and the way the signal is normalized; do not "
         "just change one number. Each must be a complete expression that can be pasted into "
-        "BRAIN as it is.\n" + blend + "\n" + _ALPHA_FORMAT)
+        "BRAIN as it is.\n" + blend + "\n"
+        + (_POWER_POOL_FORMAT if power_pool else _ALPHA_FORMAT))
+
+
+def power_pool_request(spec: FastExprSpec) -> str:
+    """The Power Pool part of the request (gen-v21): BRAIN's shape limits from
+    ``config/fastexpr.yaml`` and its description template, which the hypothesis field must
+    follow (it is pasted at submission)."""
+    rules = spec.power_pool
+    ops = rules.max_operators if rules else 8
+    fields = rules.max_data_fields if rules else 3
+    exempt = ", ".join(sorted(rules.exempt_operators)) if rules else "ts_backfill, group_backfill"
+    groups = ", ".join(sorted(rules.grouping_fields)) if rules else "country, industry, sector"
+    labels = POWER_POOL_LABELS
+    return (
+        "<power_pool>\n"
+        "These alphas are for BRAIN's Power Pool: simple, economically clear signals, judged "
+        "on a lower Sharpe bar but required to be unlike the alphas already in the Power Pool "
+        "and in production.\n"
+        f"- At most {ops} operators, every call and every arithmetic operator counted, "
+        f"repeats included ({exempt} not counted; variables do not hide operators).\n"
+        f"- At most {fields} distinct data fields (price and volume fields count; the "
+        f"grouping fields {groups} do not).\n"
+        "- One idea per alpha. No blends of two finished signals and no copies of a known "
+        "alpha with one part changed: production correlation must stay below BRAIN's limit.\n"
+        "- The \"hypothesis\" field is the submission description, in exactly this form "
+        "(each label followed by its text on the same line, 100+ characters in all):\n"
+        f"  {labels[0]} <the economic idea and why it should predict returns> "
+        f"{labels[1]} <why these fields, what they measure, coverage or units> "
+        f"{labels[2]} <why each operator and window>\n"
+        "</power_pool>")
 
 
 def _repair_prompt(hypothesis: str, bad: list[Rejected]) -> str:
@@ -1358,6 +1447,7 @@ class AlphaGenerator:
         # (field, signed Sharpe) from our field scans of this market (signal_search.py),
         # set by the research loop before each batch
         self.scanned: list[tuple[str, float]] = []
+        self.scan_mirrors = True   # False where flips do not mirror (CHN)
         # the arm's latest failure classes and the operators our alphas never used (set by
         # the research loop) choose the operator spotlight; the offset rotates it
         self.failures: list[str] = []
@@ -1455,10 +1545,14 @@ class AlphaGenerator:
         relevance = unit.hypothesis + " " + (unit.context or "")
         self._crowded, self._heavy = crowd_sets(self.field_meta, self.config,
                                                 self.spec.base_fields, self.prod_failed)
-        blends = blend_count(k, self.config.blend_share) if self.field_meta else 0
+        pp = self.settings.track == POWER_POOL
+        # Power Pool alphas: one idea in at most 3 fields, so no blend slots, no blend
+        # partners and Power Pool lessons instead of the regular ones (owner 2026-12-02)
+        blends = blend_count(k, self.config.blend_share) if self.field_meta and not pp else 0
         category = dataset_category(self.settings.dataset, self.field_meta)
-        lessons = fit_lessons(lessons_for(self.config, category, self.settings.region,
-                                          specific_first=True) + list(self.learned),
+        lessons = fit_lessons(power_pool_lessons_for(self.config, self.settings.region) if pp
+                              else lessons_for(self.config, category, self.settings.region,
+                                               specific_first=True) + list(self.learned),
                               self.config.max_lesson_chars)
         triggers = list(dict.fromkeys(self.failures))
         if category in EVENT_CATEGORIES or any(
@@ -1468,9 +1562,9 @@ class AlphaGenerator:
         spot = spotlight_ops(self.config, self.spec, triggers, self.unused_ops,
                              self._spot_offset)
         self._spot_offset += max(1, len(spot))
-        partners = self.partners()
+        partners = [] if pp else self.partners()
         history = self.history[:self.config.history_in_prompt]
-        user = _generate_prompt(unit.hypothesis, unit.context, k, blends, history)
+        user = _generate_prompt(unit.hypothesis, unit.context, k, blends, history, pp)
 
         def build(n_fields: int) -> str:
             cfg = dataclasses.replace(self.config, max_datafields_in_prompt=n_fields)
@@ -1483,8 +1577,11 @@ class AlphaGenerator:
                                        prod_failed=self.prod_failed,
                                        dataset=self.settings.dataset, lessons=lessons,
                                        partners=partners, spotlight=spot,
-                                       scanned=self.scanned)
+                                       scanned=self.scanned,
+                                       scan_mirrors=self.scan_mirrors, power_pool=pp)
 
+        if self.settings.track == POWER_POOL:
+            user = power_pool_request(self.spec) + "\n\n" + user
         # the prompt budget: fewer fields until system + request fit (the least relevant
         # fields go first: the listing is ranked), never below MIN_PROMPT_FIELDS
         n_fields = self.config.max_datafields_in_prompt
@@ -1548,6 +1645,11 @@ class AlphaGenerator:
             a = analyze(expr, self.spec, datafields=self.catalog,
                         limits=self.config.limits)
             errors = list(a.errors) or self._role_errors(a, expr) or self._structure_errors(a)
+            if not errors and self.settings.track == POWER_POOL:
+                hyp = raw.get("hypothesis") if isinstance(raw.get("hypothesis"), str) else ""
+                errors = (list(power_pool_shape(expr, self.spec,
+                                                datafields=self.catalog).problems)
+                          + [f"Power Pool {e}" for e in description_problems(hyp)])
             if not errors:
                 good.append(_Draft(expr, raw, a))
             else:
@@ -1571,8 +1673,12 @@ class AlphaGenerator:
 
     def _structure_errors(self, a: Analysis) -> list[str]:
         """``structure_errors`` for a fresh alpha; only with BRAIN's field facts (a catalog
-        with types and alpha counts), which tell signal fields and crowding apart."""
-        if not self.field_meta:
+        with types and alpha counts), which tell signal fields and crowding apart. Not for
+        Power Pool alphas: BRAIN wants one simple idea in at most 3 fields there, and the
+        rule refused the plan's own ideas (run rs20261202154525: every round-1 alpha; the
+        shape of the submitted Jj3oN3Oe, ebit / assets, has both fields heavily used);
+        BRAIN's production and Power Pool correlation checks judge novelty instead."""
+        if not self.field_meta or self.settings.track == POWER_POOL:
             return []
         return structure_errors(self._profile(a), self.field_meta, self.config)
 
@@ -1620,7 +1726,7 @@ class AlphaGenerator:
                 "start_date": s.start_date.isoformat(), "end_date": s.end_date.isoformat(),
                 "hypothesis": hyp, "dataset": dataset, "family": _clean_family(raw.get("family")),
                 "parent_id": None, "prompt_version": self.config.prompt_version,
-                "model": result.model,
+                "model": result.model, "max_trade": s.max_trade, "track": s.track,
             })
             cand.validate()
         except SchemaError as exc:

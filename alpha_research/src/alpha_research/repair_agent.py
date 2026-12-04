@@ -37,6 +37,8 @@ Method
                        liquid names (sub-universe test)
    size_tilt           final expression -> expr * (step.offset + rank(step.field)),
                        uncentred (sub-universe test; field cap by default)
+   tilt_base_part      blend A + w * B -> A * (step.offset + rank(step.field)) + w * B
+                       (the size tilt on the base part only; 2026-12-01)
    winsorize           final expression -> winsorize(expr, std=step.std)
    change_universe     universe -> step.to if it is a smaller universe of the alpha's
                        region, else the region's next smaller one
@@ -97,7 +99,7 @@ from typing import Collection, Mapping
 
 from . import blend_planner
 from . import breadth
-from . import feasibility
+from . import blend_check, feasibility
 from .evaluator import COST_FLIP, FACTOR_FIRST, SIGN_FIRST
 from .fastexpr import (Assign, Binary, Call, ComplexityLimits, FastExprError, FastExprSpec,
                        Name, Num, Unary, analyze, catalog, catalog_for, parse, render)
@@ -117,7 +119,8 @@ from .pool import Pool
 from .prompts import repair_system, repair_user
 from .repair import Lever, Playbook
 from .research_loop import assign_lineage, lineage_members, lineage_root
-from .schemas import (SHORT_RESTRICTED_REGIONS, CandidateRecord, DecisionRecord, ResultRecord,
+from . import power_pool
+from .schemas import (POWER_POOL, SHORT_RESTRICTED_REGIONS, CandidateRecord, DecisionRecord, ResultRecord,
                       SchemaError,
                       experiment_hash, neutralizations_for, normalize_expression)
 
@@ -151,6 +154,7 @@ LEVER_KINDS = {
     "tighten_truncation": "shape",
     "set_neutralization": "neutralization",
     "change_universe": "universe", "liquidity_tilt": "universe", "size_tilt": "universe",
+    "tilt_base_part": "universe",
     "backfill_fields": "data", "flip_sign": "sign",
     RECIPE_LEVER: "blend", DROP_LEVER: "parts", SIBLING_LEVER: "data",
 }
@@ -381,6 +385,7 @@ UNIVERSE_ORDER = UNIVERSE_ORDER_BY_REGION["USA"]
 
 
 COMBINE_LEVER = "combine_fixes"
+JAPAN_CHECK = "LOW_ASI_JPN_SHARPE"   # class japan: drop_weak_legs judges parts on it
 SETTING_KEYS = ("neutralization", "decay", "truncation", "universe")
 
 
@@ -571,6 +576,32 @@ def _size_tilt(c, step, spec, result=None):
     return _with_final(c, Binary("*", final, tilt))
 
 
+def _tilt_base_part(c, step, spec, result=None):
+    """A blend (build_blend shape ``A + w * B``) with the size tilt on its base part A only:
+    ``A * (offset + rank(cap)) + w * B``. For an alpha whose base earns in small caps and
+    whose partner spreads across sizes: the whole-alpha tilt cut the EUR low-vol/value base
+    from Sharpe 1.78 to 0.82 (2026-11-27), while the breadth partner needs no tilt."""
+    _need_op(spec, "rank")
+    if legs.blend_partner(c.expression, spec) is None:
+        raise LeverNotApplicable("not a blend (A + w * partner)")
+    fld, offset = step.get("field", "cap"), step.get("offset", 0.25)
+    if fld not in spec.base_fields:
+        raise LeverNotApplicable(f"{fld!r} is not a base field")
+    head, final = _final(c)
+    outer = None
+    if isinstance(final, Binary) and final.op == "*" and not (
+            isinstance(final.left, Binary) and final.left.op == "*"):
+        final, outer = final.left, final.right
+    if not (isinstance(final, Binary) and final.op == "+"):
+        raise LeverNotApplicable("the blend's final value is not A + w * B")
+    base = final.left
+    if isinstance(base, Binary) and base.op == "*" and _tilted_by(base.right, fld):
+        raise LeverNotApplicable(f"the base part is already tilted by rank({fld})")
+    tilt = Binary("+", _num(offset), Call("rank", (Name(fld),), ()))
+    new = Binary("+", Binary("*", base, tilt), final.right)
+    return _with_final(c, Binary("*", new, outer) if outer is not None else new)
+
+
 def _winsorize(c, step, spec, result=None):
     _need_op(spec, "winsorize")
     final = _final(c)[1]
@@ -595,6 +626,7 @@ MECHANICAL = {
     "backfill_fields": _backfill_fields,
     "liquidity_tilt": _liquidity_tilt,
     "size_tilt": _size_tilt,
+    "tilt_base_part": _tilt_base_part,
     "winsorize": _winsorize,
     "change_universe": _change_universe,
     **{name: _neutralize_to(target) for name, target in NEUTRALIZE_LEVERS.items()},
@@ -871,6 +903,10 @@ class RepairAgent:
         self.context = context  # prompts.brain_context(config)
         self.spec = spec
         self.memory = memory
+        # every child id handed out by this agent: a child waits in the run's queue until it
+        # goes to BRAIN and is only then stored, so memory alone cannot tell its id is taken
+        # (run rs20261201142615 crashed on two '_r1a' children of one root)
+        self.issued: set[str] = set()
         self.llm = llm
         self.datafields = catalog(datafields)  # {id: type}: types check vec_* use
         self.markets = markets  # {(region, delay): typed catalog}, ahead of datafields
@@ -884,11 +920,21 @@ class RepairAgent:
         self.pool_pnl: dict[str, dict] = {}
         # revision-breadth blends by rule (breadth.py): a BreadthConfig, None = off
         self.breadth = None
+        # economic review of rule-built blends (blend_check.py): config and reviewer model,
+        # set by the research loop; None = no review (tests, cli repair)
+        self.blend_check = None
+        self.blend_checker = None
+        # the track the research run repairs (None = regular, "power_pool" in a theme run):
+        # a regular run learns its lever order from regular repairs only
+        self.track: str | None = None
 
     def evidence(self) -> tuple[list, LeverStats, list]:
         """Repair events, lever statistics and the outcome rows, read fresh from memory."""
         outcomes = self.memory.candidate_outcomes()
-        events = repair_events(outcomes, self.learning)
+        # Power Pool repairs are judged on another bar: they never steer a regular run's
+        # lever order (a theme run learns from both: few Power Pool repairs exist)
+        learn_from = outcomes if self.track == POWER_POOL else power_pool.regular_outcomes(outcomes)
+        events = repair_events(learn_from, self.learning)
         return events, LeverStats.from_events(events, self.learning.prior,
                                               self.learning.region_prior_strength), outcomes
 
@@ -986,6 +1032,19 @@ class RepairAgent:
         self._outcomes = outcomes
         options = self._wave_options(candidate, decision, result, stats, tried, priority)
         options = self._feasible(options, candidate, decision, result, out)
+        # an alpha whose lineage starts from a field scan has no hypothesis: no blends (a
+        # signal with no economic reason is not blended; owner 2026-12-01)
+        # a Power Pool alpha is one idea in at most 3 fields: no blends either (owner
+        # 2026-12-02); the shape check would drop most, after their model calls
+        pp = candidate.track == POWER_POOL
+        no_story = self._scan_lineage(candidate, outcomes) or pp
+        if no_story:
+            dropped = [lv.name for _, lv in options
+                       if lv.name in feasibility.BLEND_LEVERS]
+            options = [x for x in options if x[1].name not in feasibility.BLEND_LEVERS]
+            out.notes.append(("Power Pool alpha (one idea, at most 3 fields)" if pp else
+                              "field-scan lineage (no hypothesis)") + ": no blends"
+                             + (f" ({', '.join(dropped)} left out)" if dropped else ""))
         # owner 2026-11-25: an alpha failing production correlation always gets a model call;
         # that class's model levers take the wave's model slot first
         # (an alpha in a mechanical-only tier gets no model call, production correlation
@@ -1036,6 +1095,9 @@ class RepairAgent:
             if self.memory.has_result_for_hash(experiment_hash(child)):
                 out.notes.append(f"{lever.name}: skipped (this experiment is already in memory)")
                 return
+            if (unfit := self._shape_problems(child)):   # the next lever gets the slot
+                out.notes.append(f"{lever.name}: breaks the Power Pool shape ({'; '.join(unfit)})")
+                return
             out.children.append(dataclasses.replace(
                 child, candidate_id=self._free_id(child.candidate_id, out.children)))
             out.notes.append(f"{lever.name}: applied")
@@ -1066,7 +1128,9 @@ class RepairAgent:
                                        config=self.learning.feasibility)
         # owner 2026-11-27: a close lead failing an information class first gets blends
         # with analyst net revision breadth, built by rule (breadth.py, no model call)
-        if self.breadth is not None and (why := info_blocked(breadth.BREADTH_LEVER)):
+        if self.breadth is not None and no_story:
+            pass
+        elif self.breadth is not None and (why := info_blocked(breadth.BREADTH_LEVER)):
             out.notes.append(f"breadth blend: not feasible: {why}")
         elif self.breadth is not None and len(out.children) < size:
             for child in self._breadth_blends(candidate, decision, result, outcomes,
@@ -1082,7 +1146,8 @@ class RepairAgent:
                     child, candidate_id=self._free_id(child.candidate_id, out.children)))
         # owner 2026-11-26: a close lead failing an information class gets a model-planned
         # wave of blends (blend_planner.py); the rest of the wave is mechanical
-        if self.blend is not None and not mech_only and len(out.children) < size:
+        if self.blend is not None and not mech_only and not no_story \
+                and len(out.children) < size:
             ok, why = blend_planner.eligible(decision, result, failing_all, self.blend.config)
             if ok and (bad := info_blocked(blend_planner.BLEND_PLAN)):
                 ok, why = False, f"not feasible: {bad}"
@@ -1114,10 +1179,22 @@ class RepairAgent:
         # part and partner tests only alongside fixes: with no feasible fix the alpha is
         # not worth the extra simulations (run rs20261127085437: two part tests of a JPN
         # alpha at Sharpe 1.10 whose fixes were all mechanical)
-        if out.children and not sign_first:
+        # sub-universe alone fails with Sharpe to spare (feasibility.sub_room): the parts of
+        # the blend's base are tested alone too, so the next wave can drop or tilt the
+        # small-cap part (drop_weak_legs reads them)
+        sub_mode = self.learning.feasibility.enabled and feasibility.sub_room(
+            result, failing_all, feasibility.sharpe_bar(decision, result),
+            self.learning.feasibility)
+        if sub_mode:
+            out.notes.append("sub-universe only, Sharpe to spare: no blends; tilt a part and "
+                             "test the base's parts")
+        if (out.children or sub_mode) and not sign_first:
             room = left - len(out.children)
-            tests = self._leg_tests(candidate, outcomes, room, out)
-            tests += self._partner_test(candidate, result, outcomes, out)
+            tests = self._leg_tests(candidate, outcomes, room, out,
+                                    source=self._part_base(candidate, outcomes)
+                                    if sub_mode else None)
+            if not pp:   # a partner test only serves a blend, which a Power Pool alpha never gets
+                tests += self._partner_test(candidate, result, outcomes, out)
             for child in tests[:max(room, 0)]:
                 key = (child.expression, child.universe, child.decay, child.neutralization,
                        child.truncation)
@@ -1126,12 +1203,44 @@ class RepairAgent:
                 seen.add(key)
                 out.children.append(dataclasses.replace(
                     child, candidate_id=self._free_id(child.candidate_id, out.children)))
+        self._check_blends(candidate, out)
+        self._fit_power_pool(out)
         if out.children:
             out.child, out.lever = out.children[0], out.children[0].lever
         else:
             out.notes.append("repair exhausted: every lever for the failing classes was "
                              "tried or did not apply")
         return out
+
+    def _scan_lineage(self, c: CandidateRecord, outcomes: list[dict]) -> bool:
+        """``c`` or an ancestor is a field scan (signal_search.py): no hypothesis."""
+        from .signal_search import SCAN_LEVER
+        by_id = {o["candidate"].candidate_id: o["candidate"] for o in outcomes}
+        node, seen = c, set()
+        while node is not None and node.candidate_id not in seen:
+            if node.lever == SCAN_LEVER:
+                return True
+            seen.add(node.candidate_id)
+            node = by_id.get(node.parent_id) if node.parent_id else None
+        return False
+
+    def _check_blends(self, candidate: CandidateRecord, out: RepairOutcome) -> None:
+        """Economic review of the wave's rule-built blends (blend_check.py): blends the
+        reviewer does not keep are dropped, kept ones carry its mechanism."""
+        cfg = self.blend_check
+        if cfg is None or not cfg.enabled:
+            return
+        blends = [c for c in out.children if c.lever in cfg.levers]
+        if not blends:
+            return
+        res = blend_check.review(self.blend_checker, candidate, blends,
+                                 self._meta(candidate.region, candidate.delay), self.spec, cfg,
+                                 context=self.context, max_output=self.max_output)
+        out.llm_calls += res.llm_calls
+        out.notes += res.notes
+        kept = {c.candidate_id: c for c in res.kept}
+        out.children = [kept.get(c.candidate_id, c) for c in out.children
+                        if c.lever not in cfg.levers or c.candidate_id in kept]
 
     def root_wave(self, candidate: CandidateRecord, decision: DecisionRecord,
                   result: ResultRecord | None, kind: str, *, grid_levers: Collection[str] = (),
@@ -1180,7 +1289,9 @@ class RepairAgent:
             if not out.children:
                 out.notes.append("root wave: the flip did not apply")
             return self._done(out)
-        if kind == "strong":
+        if kind == "strong" and candidate.track == POWER_POOL:
+            out.notes.append("Power Pool root: no blends, grid levers only")
+        elif kind == "strong":
             if self.breadth is not None:
                 for child in self._breadth_blends(candidate, decision, result, outcomes,
                                                   size, out, force=True):
@@ -1195,7 +1306,30 @@ class RepairAgent:
             if len(out.children) >= size:
                 break
             add(self._try(candidate, lever(name), decision, result, (), events, out))
+        self._check_blends(candidate, out)
+        self._fit_power_pool(out)
         return self._done(out)
+
+    def _shape_problems(self, c: CandidateRecord) -> list[str]:
+        """BRAIN's Power Pool shape for a Power Pool child (power_pool.shape_problems);
+        [] for a regular one."""
+        if c.track != POWER_POOL:
+            return []
+        return power_pool.shape_problems(
+            c, self.spec, catalog_for(self.markets, self.datafields, c.region, c.delay))
+
+    def _fit_power_pool(self, out: RepairOutcome) -> None:
+        """Drop Power Pool children that break the shape (blends, breadth, combined fixes
+        that the per-lever check in a wave does not see)."""
+        keep = []
+        for c in out.children:
+            unfit = self._shape_problems(c)
+            if unfit:
+                out.notes.append(f"{c.lever}: breaks the Power Pool shape ({'; '.join(unfit)}), "
+                                 "not simulated")
+            else:
+                keep.append(c)
+        out.children[:] = keep
 
     @staticmethod
     def _done(out: RepairOutcome) -> RepairOutcome:
@@ -1386,10 +1520,7 @@ class RepairAgent:
         meta = self.field_meta.get((c.region, c.delay), self.field_meta.get(None)) or {}
         by_id = {o["candidate"].candidate_id: o for o in outcomes}
         base = blend_planner.blend_base(c, by_id)
-        bar = (((result.check_values if result else {}) or {}).get("LOW_SHARPE") or {}).get(
-            "limit") or next((g.threshold for g in decision.gate_results
-                              if g.name in ("sharpe", "brain:LOW_SHARPE")
-                              and isinstance(g.threshold, (int, float))), None) or 1.0
+        bar = feasibility.sharpe_bar(decision, result) or 1.0
         cands = blend_planner.partner_candidates(
             c, result, failing, outcomes, meta, self.spec, self.generator_config,
             self.pool_pnl.get(c.region, {}), cfg, bar)
@@ -1534,12 +1665,15 @@ class RepairAgent:
         return children, notes
 
     def _free_id(self, base: str, taken: list[CandidateRecord]) -> str:
-        """``base`` plus the first letter suffix not used in this batch or in memory."""
+        """``base`` plus the first letter suffix not used in this batch, handed out earlier
+        by this agent (``issued``: queued, not yet stored) or in memory."""
         used = {c.candidate_id for c in taken}
         for suffix in (a + b for a in ("", *string.ascii_lowercase)
                        for b in string.ascii_lowercase):
             cid = base + suffix
-            if cid not in used and self.memory.get_candidate(cid) is None:
+            if cid not in used and cid not in self.issued \
+                    and self.memory.get_candidate(cid) is None:
+                self.issued.add(cid)
                 return cid
         raise RuntimeError(f"no free candidate id for {base}")
 
@@ -1621,7 +1755,8 @@ class RepairAgent:
                            parts=legs.part_lines(parts) if parts else None,
                            recipes=(legs.recipe_lines(self._recipes())
                                     if lever.name in (BLEND_LEVER, REWEIGHT_LEVER, "model_repair")
-                                    else None))
+                                    else None),
+                           power_pool=self.spec.power_pool if c.track == POWER_POOL else None)
         try:
             reply, calls = ask_json(self.llm, repair_system(self.context), user,
                                     max_output=self.max_output)
@@ -1772,10 +1907,17 @@ class RepairAgent:
         failing = failing_classes(decision, result) | {decision.failure_class}
         sub_mode = "sub_universe" in failing and feasibility.limit_share(result) is not None
         base_result = result if base is c else (by_id.get(base.candidate_id) or {}).get("result")
-        weak, why = legs.part_weakness(
-            rows, sub_mode=sub_mode, limit_share=feasibility.limit_share(result),
-            whole_sharpe=getattr(base_result, "sharpe", None),
-            config=self.learning.feasibility)
+        weak, why = [], ""
+        if "japan" in failing:
+            weak, why = legs.part_weakness(
+                rows, sub_mode=False, limit_share=None, whole_sharpe=None,
+                config=self.learning.feasibility, check=JAPAN_CHECK)
+        if not weak:
+            weak, why2 = legs.part_weakness(
+                rows, sub_mode=sub_mode, limit_share=feasibility.limit_share(result),
+                whole_sharpe=getattr(base_result, "sharpe", None),
+                config=self.learning.feasibility)
+            why = why2 if not why else f"{why}; {why2}"
         if not weak:
             raise LeverNotApplicable(why)
         kept = [r["part"] for i, r in enumerate(rows) if i not in weak]
@@ -1866,12 +2008,16 @@ class RepairAgent:
         return [child]
 
     def _leg_tests(self, c: CandidateRecord, outcomes: list[dict], room: int,
-                   out: RepairOutcome) -> list[CandidateRecord]:
-        """One child per part of ``c``, each the part alone (legs.py), once per lineage."""
+                   out: RepairOutcome, source: CandidateRecord | None = None
+                   ) -> list[CandidateRecord]:
+        """One child per part of ``source`` (default ``c``; the blend's base for a
+        sub-universe failure with Sharpe to spare), each the part alone (legs.py), once per
+        lineage; the children are ``c``'s, on its settings."""
         n = self.learning.leg_tests
         if n <= 0 or room <= 0 or c.lever == LEG_LEVER:
             return []
-        if legs.blend_partner(c.expression, self.spec) is not None:
+        src = source or c
+        if legs.blend_partner(src.expression, self.spec) is not None:
             # a blend's parts are its base (measured: an ancestor) and its partner
             # (_partner_test); testing them again repeats those simulations
             return []
@@ -1883,16 +2029,18 @@ class RepairAgent:
             return []
         meta = self._meta(c.region, c.delay)
         kids = []
-        for i, leg in enumerate(legs.split_legs(c.expression, self.spec, n), 1):
+        for i, leg in enumerate(legs.split_legs(src.expression, self.spec, n), 1):
             ds = legs._datasets(expression_fields(leg, self.spec), meta, self.spec)
             new = dataclasses.replace(
                 c, expression=leg, dataset=sorted(ds)[0] if len(ds) == 1 else c.dataset,
-                hypothesis=f"Part test: part {i} of {c.candidate_id} alone, to see which part "
+                hypothesis=f"Part test: part {i} of {src.candidate_id} alone, to see which part "
                            f"carries the alpha and which one fails. {c.hypothesis or ''}".strip())
             child = self._child(c, new, LEG_LEVER)
             if child is not None:
                 kids.append(child)
-                out.notes.append(f"{LEG_LEVER}: part {i} of {len(legs.split_legs(c.expression, self.spec, n))}")
+                out.notes.append(f"{LEG_LEVER}: part {i} of "
+                                 f"{len(legs.split_legs(src.expression, self.spec, n))}"
+                                 + (f" of base {src.candidate_id}" if src is not c else ""))
         return kids
 
     def _swap_sibling(self, c: CandidateRecord, step: Mapping,

@@ -16,7 +16,7 @@ import urllib.parse
 
 import pytest
 
-from alpha_research import brain_api, cli
+from alpha_research import brain_api, cli, power_pool
 from alpha_research.brain_api import (BrainApiError, BrainAuthError, BrainSession,
                                       RealBrainClient, Response, brain_config_from_dict,
                                       list_datafields, list_operators, load_brain_config,
@@ -1026,3 +1026,46 @@ def test_prompt_credentials_prefers_the_environment(monkeypatch):
     monkeypatch.setattr(brain_api.getpass, "getpass", lambda prompt: "")
     with pytest.raises(BrainAuthError, match="no BRAIN login"):
         brain_api.prompt_credentials()
+
+
+# ------------------------------------------- description (owner 2026-12-03)
+
+def test_description_is_set_on_brain_before_the_checks_are_read(bcfg, config, memory, candidate):
+    """BRAIN computes PROD/SELF correlation only for an alpha with a description."""
+    routes = brain_routes({("PATCH", "/alphas/A1"): [ok({"id": "A1"})]})
+    client, transport, vc = make_client(routes, bcfg)
+    c = candidate()
+    r = Simulator(client, memory, config, sleep=vc.sleep, clock=vc.clock).run(c)
+    patch = [i for i, x in enumerate(transport.calls) if x["method"] == "PATCH"]
+    check = [i for i, x in enumerate(transport.calls) if x["path"] == "/alphas/A1/check"]
+    assert len(patch) == 1 and patch[0] < min(check)
+    body = transport.calls[patch[0]]["body"]
+    assert body == {"regular": {"description": power_pool.brain_description(c)}}
+    assert "brain_description: set" in r.notes
+
+
+def test_a_refused_description_is_a_note_not_a_failure(bcfg, config, memory, candidate):
+    routes = brain_routes({("PATCH", "/alphas/A1"): [ok({"detail": "no"}, status=400)]})
+    client, _, vc = make_client(routes, bcfg)
+    r = Simulator(client, memory, config, sleep=vc.sleep, clock=vc.clock).run(candidate())
+    assert r.status == "complete"
+    assert any(n.startswith("brain_description_failed: PATCH returned 400") for n in r.notes)
+
+
+def test_description_can_be_switched_off(bcfg, config, memory, candidate):
+    client, transport, vc = make_client(brain_routes(), dataclasses.replace(
+        bcfg, send_description=False))
+    Simulator(client, memory, config, sleep=vc.sleep, clock=vc.clock).run(candidate())
+    assert transport.paths("PATCH") == []
+
+
+def test_composed_description_fits_the_power_pool_template(candidate):
+    c = dataclasses.replace(candidate(), hypothesis="[scan field=f] Field scan of f alone.",
+                            expression="rank(ts_backfill(vec_avg(loan_rate), 63))")
+    text = power_pool.brain_description(c)
+    assert power_pool.description_problems(text) == []
+    assert "[scan" not in text and "loan_rate" in text and "ts_backfill" in text
+    templ = ("Idea: a long enough idea sentence here. Rationale for data used: the field is "
+             "a clean measure. Rationale for operators used: rank keeps it cross-sectional.")
+    assert power_pool.brain_description(dataclasses.replace(c, hypothesis=templ)) == \
+        power_pool.description_text(templ)

@@ -238,7 +238,10 @@ the simulator marks a result `invalid` if that period overlaps the holdout, so a
 BRAIN's default period cannot leak the holdout (OQ-12). BRAIN's `testPeriod` setting is
 not used. Fixed settings sent with every simulation (instrument type,
 pasteurization, unit and NaN handling, language) live in `config/brain.yaml`.
-Up to `simulator.max_concurrent` (4) simulations run on BRAIN at once (OQ-3).
+Up to `simulator.max_concurrent` (8) simulations run on BRAIN at once (OQ-3). With
+`brain.yaml` `parallel_fetch` (on) each alpha is polled on its own thread and a finished
+alpha's results, recordsets, self-correlation and checks are fetched at the same time, so
+one slow fetch no longer holds the other alphas back (2026-12-01).
 `cli research` needs `--max-simulations`; `--max-llm-calls` is optional (2026-11-25): without
 it the run ends when every generator model has hit its own (free-tier) limit, at the
 simulation budget, after `--rounds`, or after `director.stop_after_idle_rounds` rounds that
@@ -765,6 +768,26 @@ the stage, never a decision rule); arrows carry the alpha counts between stages.
 (or open `#pipeline=<stage>`, e.g. `#pipeline=repair`) for that stage's statistics: tiles, bar
 charts and tables from memory and the run reports. The time range applies. Built by
 `dashboard_pipeline.py` (`/api/pipeline?days=`).
+
+## Power Pool theme runs (2026-12-02)
+
+A research plan with a `power_pool` block (`theme`, `ends`, `max_trade`, `notes`) makes a
+theme run: every arm and seed gets `track: power_pool` and max_trade ON, the run stays on the
+plan's regions (no rotation) and its own arms (no Arm Designer). Power Pool alphas are judged
+by `config/thresholds.yaml` `power_pool`: Sharpe >= 1.0, no fitness bar, the 2-year/ladder/
+returns checks relaxed, Power Pool correlation an alpha gate, and every other BRAIN check
+(turnover, sub-universe, robust universe, Japan, concentration, self and production
+correlation) still a gate. Every alpha must fit BRAIN's shape (<= 8 operators, <= 3 data
+fields) before it reaches BRAIN, and its hypothesis is the submission description (Idea /
+Rationale for data used / Rationale for operators used). The Generator asks for both and
+sends back alphas that miss them, the Repair Agent skips fixes that break the shape, and a
+guard after the Critic drops anything still over it.
+
+```bash
+PYTHONPATH=src python3 -m alpha_research.cli research --plan config/research_plan.pp_asi.yaml \
+    --max-simulations 80 --per-round 8 --rounds 10
+PYTHONPATH=src python3 -m alpha_research.cli power-pool     # accepts + descriptions to paste
+```
 
 ## Regenerating fixtures
 

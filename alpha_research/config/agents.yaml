@@ -67,7 +67,8 @@ critic:
 # stable_year_share of the years is flagged (decisions unchanged). enabled: false = off.
 blend_plan:
   enabled: true
-  classes: [prod_correlation, self_correlation, sharpe, recent_sharpe, sub_universe]
+  # japan (2026-12-03): planned blends raised ASI Japan robustness by +0.52 in the median (7)
+  classes: [prod_correlation, self_correlation, sharpe, recent_sharpe, sub_universe, japan]
   max_distance: 0.4
   max_candidates: 10
   fields_per_candidate: 8
@@ -162,6 +163,7 @@ repair:
   cross_region_distance: 0.15
   cross_region_leads: 2
   recheck_every_rounds: 2          # alphas waiting on BRAIN's late checks (PROD_CORRELATION) fetched again every 2 rounds; a new repair starts its wave at once (0 = run start only)
+  recheck_min_minutes: 60          # mid-run rechecks skip alphas rechecked in the last hour; they run in the background while the batch goes on (2026-12-01: 13 min a pass on the same 6 alphas)
   max_share_per_round: 1.0         # queued repairs take up to this share of a round's slots first
   # Repair waves (owner 2026-11-23): a near miss gets fixes_per_wave different fixes (one
   # per kind of change first) simulated together; when all are back, the next wave starts
@@ -188,7 +190,7 @@ repair:
     enabled: true
     max_mechanical_sharpe_gain: 0.10   # Sharpe needing more than x1.10: no mechanical lever
     rn_support_share: 0.9              # ... a neutralization only if risk-neutralized >= 0.9 x bar
-    tilt_levers: [size_tilt, liquidity_tilt, change_universe]
+    tilt_levers: [size_tilt, tilt_base_part, liquidity_tilt, change_universe]
     tilt_margin: 1.0                   # tilts only if sub-universe Sharpe >= limit share x bar
     max_mechanical_sub_gain: 0.10      # other reshapes only within 0.10 of that floor
     blend_min_parent_ratio_share: 0.5  # no blend onto an alpha whose own sub-universe ratio < 0.5 x limit share
@@ -200,6 +202,16 @@ repair:
     # tighten_truncation is not one: truncation 0.02 left every number of that alpha unchanged
     concentration_far_ratio: 3.0
     concentration_levers: [swap_sibling_field, backfill_fields, rank_transform, winsorize]
+    # only sub-universe fails and Sharpe >= 1.3 x bar: no blend levers (BRAIN's limit is a
+    # share of the alpha's own Sharpe, so a partner raises both); tilt a part and test the
+    # base's parts instead (2026-12-01, EUR r03a265_001: four blends at Sharpe 1.79-2.99
+    # kept the ratio at 0.36-0.40 vs 0.52). 0 = off.
+    sub_room_sharpe_share: 1.3
+    # Japan robustness (ASI LOW_ASI_JPN_SHARPE) fails: levers that lean the alpha toward
+    # liquid names or add analyst breadth are left out (2026-12-03, ASI repairs in memory,
+    # median change in Japan Sharpe: liquidity tilt -0.50, hump -0.76,
+    # restrict_to_liquid_fields -0.98, breadth blends -0.20). [] = off.
+    japan_harmful_levers: [liquidity_tilt, hump, restrict_to_liquid_fields, breadth_blend]
   # Wave size by how close and how real the alpha is (owner 2026-11-23: many fixes only for
   # alphas that are really close and have value). Distance to accept = sum of each failing
   # check's normalized shortfall (lever_stats.distance). In memory on 2026-11-23 both
@@ -273,6 +285,12 @@ director:
   # call per arm, as before). Run rs20261125173606: new alphas waited ~30 min twice for a
   # repair batch's timeouts while 2 of 4 slots sat idle. false = generate after the batch.
   fill_freed_slots: true
+  # Owner 2026-12-01: continuous flow. When a freed slot finds the round's new alphas all
+  # sent, the next round opens inside the running batch (its repairs first, then the
+  # Director's allocation), so a decided alpha's slot is refilled at once. Runs of
+  # 2026-11-30/12-01 averaged 1.9-2.8 alphas on BRAIN of 6: each round drained to its
+  # slowest alpha before the next round was generated. false = round by round.
+  continuous: true
   # With no model-call cap (--max-llm-calls is optional since 2026-11-25) a run ends when
   # every generator model is down (its free limit), the simulation budget or the rounds; this
   # many rounds in a row that send nothing to BRAIN end it too.
@@ -324,6 +342,11 @@ field_scan:
   show_min_sharpe: 0.5      # the Generator sees scanned fields at |Sharpe| >= this
   show_max: 8
   min_field_alphas: 5       # fields at least this many BRAIN alphas use first (not crowded)
+  skip_names:               # ids that name a class or code, not a number (run
+                            # rs20261201104715: industry_classification_level2,
+                            # china_top1000_method2_grouping20, ..._currency_code_nogics)
+    - 'classification|grouping|_code\b|_code_|currency|_flag\b|_flag_'
+    - '^index_|_index_level|_dt$|_dt_|_date$|_date_'
   skip_descriptions:        # no signal: flags, calendar values, raw price levels (dry run
                             # 2026-12-01 picked iso_week_number, a 20-F presence flag, option ask)
     - '\bflag\b'
@@ -351,6 +374,23 @@ root_waves:
   grid_levers: [neutralize_statistical, neutralize_slow, neutralize_slow_and_fast]
   grid_fixes: 2
   max_resume: 3             # roots in memory (this run's regions, no child yet) at run start
+
+# Economic review of rule-built blends (blend_check.py, owner 2026-12-01): two signals that
+# each showed Sharpe are not blended without an economic reason for each part and for the
+# pair. One model call per repair wave holding such blends; blends not kept (or not
+# reviewed) are dropped; a kept blend's hypothesis carries the reviewer's mechanism.
+# Field-scan lineages (no hypothesis) get no blends at all. The reviewer is never one of the
+# exclude_top_generators strongest generator models (share of fresh alphas reaching best
+# |Sharpe| >= strong_sharpe, from memory at each run start; 2026-12-01: Gemini 25%, Ernie
+# 14%, Nemotron 13%, Qwen 10%, gpt-oss 9%).
+blend_check:
+  enabled: true
+  levers: [breadth_blend, recipe_blend, blend_other_dataset]
+  models: [groq:gpt-oss-120b, groq:qwen/qwen3.8-27b, nvidia/nemotron-3.5-lightning:free]
+  exclude_top_generators: 2
+  strong_sharpe: 1.25
+  min_alphas: 20
+  min_mechanism_chars: 40
 
 max_output: 4096                   # output cap for one model call
 

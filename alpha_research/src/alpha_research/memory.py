@@ -391,7 +391,9 @@ class MemoryStore:
     def simulations_by_region(self, since: str | None = None) -> dict[str, dict]:
         """{region: {"simulations": n, "last": time}} for candidates that reached BRAIN
         (any result but ``invalid``), counting results recorded on or after ``since`` (ISO
-        date or time). Used to rotate regions across research runs. Read-only."""
+        date or time). Used to rotate regions across research runs, so Power Pool alphas
+        (track power_pool: theme runs stay in their theme's market outside the rotation) are
+        not counted. Read-only."""
         rows = self.conn.execute(
             "SELECT c.candidate_id, c.payload_json AS cand, MAX(r.created_at) AS last "
             "FROM results r JOIN candidates c ON c.candidate_id = r.candidate_id "
@@ -399,7 +401,10 @@ class MemoryStore:
             (since or "",)).fetchall()
         out: dict[str, dict] = {}
         for r in rows:
-            region = json.loads(r["cand"]).get("region")
+            cand = json.loads(r["cand"])
+            if cand.get("track") == "power_pool":
+                continue
+            region = cand.get("region")
             info = out.setdefault(region, {"simulations": 0, "last": None})
             info["simulations"] += 1
             info["last"] = max(info["last"] or "", r["last"])

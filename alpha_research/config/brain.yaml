@@ -18,8 +18,8 @@ settings:
 request_timeout_seconds: 60
 recordset_max_wait_seconds: 300     # waiting on Retry-After for PnL and yearly stats
 # Correlations and the final checks are computed by BRAIN on demand and often take hours
-# (PROD_CORRELATION, 2026-11-24): waiting long for them holds up every other finished alpha,
-# since results are fetched one at a time. Wait briefly; `cli recheck` (and every research
+# (PROD_CORRELATION, 2026-11-24): waiting long for them holds up this alpha's decision (and,
+# before parallel_fetch, every other finished alpha). Wait briefly; `cli recheck` (and every research
 # run start) fetches what was unfinished.
 self_correlation_max_wait_seconds: 60
 rate_limit_max_wait_seconds: 900    # total wait on 429 (too many concurrent simulations) per request
@@ -29,6 +29,18 @@ fetch_self_correlation: true
 # here; SELF_CORRELATION PENDING there, a value here), so these replace them.
 fetch_submission_check: true
 check_max_wait_seconds: 60
+# Fetch a finished alpha's pieces (alpha, recordsets, self-correlation, checks) at the same
+# time, and poll each alpha on its own thread, so one alpha's slow fetch never holds the
+# batch (2026-12-01: run rs20261201142615 sent a new alpha only every 3-5 min). false = the
+# old one-at-a-time behaviour.
+parallel_fetch: true
+# Set each alpha's description on BRAIN (PATCH /alphas/<id>, regular.description) before its
+# checks are read: BRAIN computes PROD_CORRELATION / SELF_CORRELATION only for an alpha with
+# a description (owner 2026-12-03). The text is the hypothesis in the Power Pool template
+# (Idea / Rationale for data used / Rationale for operators used), composed from the
+# hypothesis and expression when the hypothesis is not in it. Rechecks of pending alphas set
+# it too. false = never.
+send_description: true
 # BRAIN failure messages that are BRAIN's own trouble, not the alpha's: such a simulation is
 # submitted once more (run rs20261111174623 lost one to the first message).
 retry_error_messages:

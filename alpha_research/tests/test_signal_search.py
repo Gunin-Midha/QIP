@@ -42,7 +42,8 @@ def test_root_kind(sharpe, rn, mirrors, kind):
 
 def test_only_roots_and_complete_results_count():
     assert ss.root_kind(cand("increase_decay"), result(1.5), 1.58, True, CFG)[0] is None
-    assert ss.root_kind(cand("field_scan"), result(1.5), 1.58, True, CFG)[0] == "strong"
+    # a scan has no hypothesis: neutralizations only, never blends (2026-12-01)
+    assert ss.root_kind(cand("field_scan"), result(1.5), 1.58, True, CFG)[0] == "grid"
     assert ss.root_kind(cand("critic_revision"), result(1.5), 1.58, True, CFG)[0] == "strong"
     assert ss.root_kind(cand(), result(1.5, status="timeout"), 1.58, True, CFG)[0] is None
     off = dataclasses.replace(CFG, enabled=False)
@@ -93,6 +94,18 @@ def test_scan_lines_put_the_arms_dataset_first():
     scans = {"fa_a": 0.6, "fb_a": -1.1, "fb_b": 0.2}
     cfg = ss.ScanConfig(enabled=True, show_min_sharpe=0.5)
     assert ss.scan_lines(scans, meta, "fund1", cfg) == [("fa_a", 0.6), ("fb_a", -1.1)]
+    # where flips do not mirror (CHN) a negative result is no hint: left out
+    assert ss.scan_lines(scans, meta, "fund1", cfg, mirrors=False) == [("fa_a", 0.6)]
+
+
+def test_scan_skips_class_and_code_ids():
+    meta = meta_fixture()
+    meta["industry_classification_level2"] = dict(meta["fa_a"])
+    meta["div_currency_code_x"] = dict(meta["fa_a"])
+    cfg = ss.ScanConfig(enabled=True, per_dataset=20,
+                        skip_names=("classification|_code_",))
+    out = ss.choose_fields(meta, SPEC, GEN_CONFIG, set(), cfg, 30)
+    assert "industry_classification_level2" not in out and "div_currency_code_x" not in out
 
 
 @pytest.mark.parametrize("raw, match", [
@@ -164,7 +177,7 @@ def scan_run(memory, config, playbook, brain, **scan):
         AGENTS, field_scan=ss.ScanConfig(enabled=True, per_region=4, per_dataset=2, **scan),
         root_waves=dataclasses.replace(CFG, max_resume=0))
     run = make_run(memory, config, playbook, brain=brain, agents=agents,
-                   budget=Budget(max_simulations=4, per_round=4, max_llm_calls=100))
+                   budget=Budget(max_simulations=10, per_round=4, max_llm_calls=100))
     run.markets[("USA", 1)] = (FIELDS, meta)
     from alpha_research.fastexpr import catalog
     run._mtyped[("USA", 1)] = catalog(FIELDS, meta)
@@ -172,13 +185,16 @@ def scan_run(memory, config, playbook, brain, **scan):
 
 
 def test_field_scan_runs_first_outside_the_budget_and_grid_roots_get_neutralizations(
-        memory, config, playbook):
+        memory, make_config, playbook):
     brain = ScanBrain()
-    run = scan_run(memory, config, playbook, brain)
-    report = run.run(2)
+    run = scan_run(memory, make_config(simulator__max_concurrent=4), playbook, brain)
+    report = run.run(3)
     scans = [c for c in brain.submitted if c.lever == "field_scan"]
     assert len(scans) == 4 and report["field_scan"]["simulations"] == 4
-    assert brain.submitted[:4] == scans                     # before any new alpha
+    assert report["field_scan"]["planned"] == 4 and report["field_scan"]["not_run"] == 0
+    # scans fill the idle slots of the rounds' batches (2026-12-01): the first batch goes
+    # out with the round's own alphas, never as a scan-only phase before it
+    assert brain.submitted[0].lever != "field_scan"
     # scans are not counted in the run's simulation budget
     assert report["simulations_used"] == len(brain.submitted) - 4
     assert all(c.model == ss.SCAN_MODEL and ss.scanned_field(c) for c in scans)
@@ -248,3 +264,126 @@ def test_scan_prefers_used_fields_and_skips_non_signal_descriptions():
     assert "flagged" not in out
     fund1 = [f for f in out if (meta[f]["dataset"] == "fund1")]
     assert fund1[-1] == "fa_once"     # used by fewer than min_field_alphas: last
+
+
+def test_scans_with_no_idle_slot_run_after_the_last_round(memory, config, playbook):
+    brain = ScanBrain()
+    run = scan_run(memory, config, playbook, brain)
+    run.max_concurrent = 1                     # one at a time: never an idle slot
+    report = run.run(1)
+    scans = [i for i, c in enumerate(brain.submitted) if c.lever == "field_scan"]
+    assert len(scans) == 4 and report["field_scan"]["not_run"] == 0
+    assert scans == list(range(len(brain.submitted) - 4, len(brain.submitted)))  # last
+
+
+def test_a_stop_by_hand_drops_the_waiting_scans(memory, config, playbook):
+    run = scan_run(memory, config, playbook, ScanBrain())
+    run.max_concurrent = 1
+    run._field_scan()
+    run.request_stop("test")
+    run._finish_scans()
+    assert len(run.scan_queue) == 4 and run.scan_used == 0
+
+
+
+class SlowScanBrain(ScanBrain):
+    """Scans never finish on BRAIN (they time out on our side after max_poll_seconds); the
+    clock time of every submission is recorded."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock, self.at = clock, {}
+
+    def submit(self, c):
+        self.at[c.candidate_id] = self.clock()
+        if c.lever == "field_scan":
+            self.submitted.append(c)
+            self.fx.register(c.candidate_id, "sim_to_01")
+            return self.fx.submit(c)
+        return super().submit(c)
+
+
+def test_a_slow_scan_does_not_hold_the_next_round_back(memory, make_config, playbook):
+    config = make_config(simulator__max_concurrent=4)
+    from alpha_research.simulator import VirtualClock
+    from alpha_research.research import ResearchRun
+    vc = VirtualClock()
+    brain = SlowScanBrain(vc.clock)
+    meta = {f: m for f, m in meta_fixture().items() if f in FIELDS}
+    agents = dataclasses.replace(
+        AGENTS, field_scan=ss.ScanConfig(enabled=True, per_region=2, per_dataset=2),
+        root_waves=dataclasses.replace(CFG, enabled=False))
+    run = ResearchRun(__import__("test_research").plans(), agents,
+                      Budget(max_simulations=8, per_round=2, max_llm_calls=100),
+                      llm_factory=lambda m, r=RouterLLM(): r, client=brain, config=config,
+                      playbook=playbook, spec=SPEC, generator_config=GEN_CONFIG, memory=memory,
+                      seed=0, sleep=vc.sleep, clock=vc.clock, run_id="rs1")
+    from alpha_research.fastexpr import catalog
+    run.markets[("USA", 1)] = (FIELDS, meta)
+    run._mtyped[("USA", 1)] = catalog(FIELDS, meta)
+    report = run.run(3)
+    scans = [c.candidate_id for c in brain.submitted if c.lever == "field_scan"]
+    assert len(scans) == 2                         # each submitted once, never again
+    first_scan = min(brain.at[i] for i in scans)
+    order = [c.candidate_id for c in brain.submitted]
+    later = [c for c in brain.submitted if c.lever != "field_scan"
+             and order.index(c.candidate_id) > order.index(scans[-1])]
+    # alphas of later rounds went to BRAIN while the scans were still running (a scan
+    # times out only after max_poll_seconds, 600 s here)
+    assert later and min(brain.at[c.candidate_id] for c in later) < first_scan + 600
+    assert report["field_scan"]["simulations"] == 2   # resumed and finished at the end
+
+
+def _negative_root(memory, cid="neg_001"):
+    c = CandidateRecord(candidate_id=cid, expression="rank(ts_delta(close, 5))",
+                        region="USA", universe="TOP3000", delay=1, decay=4,
+                        neutralization="SUBINDUSTRY", truncation=0.08, dataset="pv1",
+                        start_date=date(2019, 1, 1), end_date=date(2023, 12, 31))
+    memory.put_candidate(c)
+    res = ResultRecord(candidate_id=cid, status="complete", sharpe=-1.4, fitness=-1.0)
+    dec = DecisionRecord(candidate_id=cid, decision="reject", failure_class="sharpe",
+                         reasons=[], gate_results=[])
+    memory.put_result(res)
+    memory.put_decision(dec)
+    return c, dec, res
+
+
+def test_queued_children_never_share_an_id(memory, config, playbook):
+    """Run rs20261201142615 crashed: a resumed repair wave and a root wave of the same alpha
+    both named a child '_r1a' (memory had neither until it went to BRAIN)."""
+    run = make_run(memory, config, playbook)
+    c, dec, res = _negative_root(memory)
+    first = run.repairer.root_wave(c, dec, res, "strong", grid_levers=CFG.grid_levers)
+    second = run.repairer.root_wave(c, dec, res, "strong", grid_levers=CFG.grid_levers)
+    ids = [k.candidate_id for k in first.children + second.children]
+    assert ids and len(ids) == len(set(ids))
+
+
+def test_a_root_with_an_open_repair_wave_gets_no_root_wave(memory, config, playbook):
+    agents = dataclasses.replace(AGENTS, root_waves=dataclasses.replace(CFG, max_resume=3))
+    run = make_run(memory, config, playbook, agents=agents)
+    c, dec, res = _negative_root(memory)
+    run.waves["neg_001/w1"] = {"arm": ARM, "parent": (c, dec, res), "pending": {"neg_001_r1a"},
+                               "done": [], "credit": True}
+    run._resume_roots()
+    assert not run.root_log
+    run.waves.clear()
+    run._resume_roots()          # without the open wave it is a strong root
+    assert [w["root"] for w in run.root_log] == ["neg_001"]
+
+
+def test_root_bar_is_the_decisions_own_sharpe_gate(memory, config, playbook):
+    """A Power Pool root is judged against its own Sharpe gate (1.0), not the market's
+    regular bar (BRAIN's LOW_SHARPE limit 1.58); bug seen in run rs20261204045846."""
+    from alpha_research.schemas import GateResult
+    run = make_run(memory, config, playbook)
+    c = SimpleNamespace(region="USA", delay=1)
+    res = SimpleNamespace(check_values={"LOW_SHARPE": {"value": 0.8, "limit": 1.58}})
+    pp = SimpleNamespace(gate_results=[GateResult("sharpe", False, 0.8, 1.0, "")])
+    assert run._root_bar(c, pp, res) == 1.0
+    regular = SimpleNamespace(gate_results=[GateResult("brain:LOW_SHARPE", False, 0.8, 1.58, "")])
+    assert run._root_bar(c, regular, res) == 1.58
+    assert run._root_bar(c, None, res) == run._market_bar("USA", 1)
+    # Sharpe 0.8 is strong under the Power Pool bar (>= 0.76 x 1.0), grid under 1.58
+    assert ss.root_kind(cand(), result(0.8), 1.0, True, CFG)[0] == "strong"
+    assert ss.root_kind(cand(), result(0.8), 1.58, True, CFG)[0] == "grid"

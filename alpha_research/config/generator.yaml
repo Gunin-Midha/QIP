@@ -1,7 +1,7 @@
 # Alpha Generator settings (Phase 3). Technical limits have values. Policy limits are
 # null (= not configured, the check is skipped) until the owner decides (OQ-11).
 generator:
-  prompt_version: gen-v19      # written to CandidateRecord.prompt_version; bump when prompts change
+  prompt_version: gen-v23      # written to CandidateRecord.prompt_version; bump when prompts change
   max_repair_rounds: 1         # times rejected expressions are sent back to the model for a fix
   max_paper_chars: 120000      # longer papers are cut to this many characters (null = no cut)
   max_hypotheses_per_paper: 5  # hypotheses extracted from one paper
@@ -35,6 +35,7 @@ generator:
       self_correlation: [ts_regression, group_mean, bucket]
       sub_universe: [group_mean, ts_scale, scale_down]
       investability: [ts_target_tvr_decay, trade_when, ts_decay_linear]
+      japan: [group_rank, group_zscore, ts_rank]
       concentration: [scale_down, ts_scale, quantile]
       event: [days_from_last_change, last_diff_value, ts_step, vec_count]
 
@@ -94,6 +95,14 @@ generator:
   # Per region, from BRAIN's region guides (shown after the `all` lesson). BRAIN's limits
   # themselves come from the market line of the prompt, never typed here.
   region_lessons:
+    ASI: >-
+      ASI: every alpha must also hold on the region's Japanese stocks (BRAIN's Japan
+      robustness, Sharpe >= 1.0 there), the check most ASI ideas fail. Share of our ASI
+      alphas that passed it, by dataset (2026-12-03): chart-pattern model scores 4 of 5,
+      short interest 9 of 20, fundamental ratios 11 of 83, price/volume 3 of 32 (reversals
+      ranked within country), analyst estimates 1 of 28 (the EPS-estimate trend failed
+      Japan in every variant, -0.4 to 0.4, though Sharpe reached 2.9). Keep analyst
+      estimate parts out of ASI alphas unless the idea needs them.
     CHN: >-
       China: trading costs are high (BRAIN's bar is in the market line). Our CHN alphas
       lost about 0.22 of annual return per unit of daily turnover: median Sharpe -0.33
@@ -107,6 +116,31 @@ generator:
       alpha keeps the costs: a negative result is not a positive one turned round. Daily
       price limits (5-10%) cap one-day moves. Keep the robust-universe Sharpe close to the
       full universe's.
+  # Power Pool arms (track power_pool, owner 2026-12-02) get these instead of the category
+  # lessons and the Lesson Writer's (both from regular alphas, which advise blends); the
+  # region guide above still follows. "all" goes to every Power Pool arm. Evidence: our 32
+  # ASI probes of 2026-12-02 (candidates/probe_20261202*_asi_pp.json, max_trade ON).
+  power_pool_lessons:
+    all: >-
+      A Power Pool alpha is one economic idea in at most three fields, judged on a lower
+      Sharpe bar (see the market line), so the target is a clean signal with Sharpe 1.2-2,
+      not a blend: one or two fields of one dataset, a slow transformation (a year-on-year
+      change, a trailing z-score, the variability over one to three months), ranked within
+      a group. A plain level of a widely used field is likely in production already; its
+      change against its own history, or a ratio with a less used field of the same kind,
+      is a different idea. The sub-universe and robust-universe tests are gates here, so
+      keep turnover low (decay, windows of 20+ days) and avoid signals carried by a few
+      illiquid names.
+    ASI: >-
+      ASI Power Pool (our probes and theme runs): passed Japan robustness: the one-year
+      change of an operating-profit or cash-flow ratio to assets, ranked within country
+      (Sharpe 2.25, submitted); a volume-adjusted 60-day reversal ranked within country
+      (Sharpe 1.3-1.5, Japan 1.0-1.2); the variability of a stock-lending cost over a month,
+      negative (Sharpe 1.88, robust universe missed by a little: lean toward liquid names).
+      Failed: price-to-value levels (Japan 0.22), the theme's news and sentiment fields
+      (|Sharpe| <= 0.6). COUNTRY neutralization lowered Japan robustness (0.99 -> 0.45);
+      ranking within country under an industry, SLOW or STATISTICAL neutralization kept
+      it. A blend with an alpha already in the Power Pool failed production correlation.
   category_lessons:
     all: >-
       When you combine parts, keep their speeds alike or smooth the fast part first: each
@@ -114,23 +148,23 @@ generator:
       sets the blend's turnover and behaviour over a slow one (analyst revisions) and
       traded one strong year for a weak one. A part helps a blend only if it is strong in
       the years the blend is weak without being weak in the others. BRAIN rejects an alpha
-      too correlated with its production alphas, and reshaping the same signal (another
-      peer group, size tilt, horizon or neutralization) does not change that; new
-      information does. A part from another dataset at about equal weight lowered a
-      reversal's production correlation from 0.74 to 0.65, a third of the weight only to
-      0.72. Such a part need not pass alone: it must carry different information and be
+      too correlated with its production alphas. Reshaping the same signal (peer group,
+      size tilt, horizon, neutralization) or taking out a factor with vector_neut
+      (momentum, reversal, size, volume: 0.93, 0.82, 0.80 moved by 0.01 or less) does not
+      change that; new information does. A part from another dataset at about equal weight
+      cut a reversal's production correlation from 0.74 to 0.65, a third only to
+      0.72. The part need not pass alone: it must carry different information and be
       sound in the large stocks. In IND a momentum-minus-reversal alpha (production
       correlation 0.73) blended 1:1 with the three-month z-score of the consensus EPS or
       net-profit estimate passed at 0.69, and its Sharpe on BRAIN's robust universe rose
-      (1.01 to 1.36); blended with net-margin levels or changes, or news sentiment, it fell
-      below the limit (0.53-0.97). Prefer analyst parts that cover the large stocks; at half
-      weight the same part left the correlation at 0.71. Keep each alpha's search narrow
-      (BRAIN's research guide): from a family of similar fields (one measure at several
+      (1.01 to 1.36); with net-margin or news-sentiment parts it fell below the limit
+      (0.53-0.97). Prefer analyst parts that cover the large stocks; half weight left 0.71. Keep each alpha's search narrow
+      (BRAIN's guide): from a family of similar fields (one measure at several
       horizons or maturities, such as 30-, 120- and 360-day implied volatility) use one;
       from a group of similar operators (ts_mean, ts_median, ts_sum; ts_delta, ts_av_diff,
       ts_zscore; group_rank, group_zscore) use one; use common windows, 5, 10 or 21 days for
       a fast signal and 63, 121 or 252 for a slow one. Variants of a field, operator or
-      window are for later, once a version shows signal.
+      window come later, once a version shows signal.
     pv: >-
       Signals built only from price and volume (open, close, returns, volume, vwap) are the
       most common production alphas, so they tend to fail BRAIN's production correlation

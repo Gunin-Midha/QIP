@@ -49,6 +49,25 @@ class GatesConfig:
     # limit; an AMR lead's CONCENTRATED_WEIGHT 0.61 vs 0.10 came back WARNING and was never
     # routed to concentration (evaluator.warnings_beyond_limit)
     warning_beyond_limit: tuple[tuple[str, str], ...] = ()
+    # our own gates left out entirely (not pending, not failed): "fitness" for Power Pool
+    # alphas, whose rules have no fitness bar (Config.for_track)
+    omit_gates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PowerPoolPolicy:
+    """How a Power Pool alpha (CandidateRecord.track "power_pool") is judged instead of a
+    regular one (BRAIN's "Power Pool Alphas" doc, pasted by the owner 2026-12-02): Sharpe
+    >= ``sharpe_min``; the regular-alpha checks in ``relaxed_checks`` are not gates; our
+    gates in ``omit_gates`` are left out; the checks in ``alpha_checks`` (Power Pool
+    correlation) are alpha gates instead of submission checks, so an alpha is pending until
+    BRAIN has computed them. Every other BRAIN check (turnover, sub-universe, robust
+    universe, Japan, concentration, self/production correlation: owner 2026-12-02,
+    LL8E3JL6 refused on PROD_CORRELATION) stays a gate."""
+    sharpe_min: float | None = None
+    relaxed_checks: tuple[str, ...] = ()
+    omit_gates: tuple[str, ...] = ()
+    alpha_checks: tuple[str, ...] = ()
 
 
 # gate keys a region override may set, with their allowed range
@@ -168,6 +187,34 @@ class Config:
     repair: RepairPolicy = field(default_factory=RepairPolicy)
     # "USA" or "USA/D0" -> gate overrides ({key: value}); the region/delay key wins
     regions: dict = field(default_factory=dict, compare=False)
+    power_pool: PowerPoolPolicy | None = None   # None: no Power Pool rules configured
+
+    def for_candidate(self, candidate) -> "Config":
+        """The config a candidate is judged by: its region/delay overrides, then its
+        track's rules (``for_track``)."""
+        return self.for_settings(candidate.region, candidate.delay).for_track(
+            getattr(candidate, "track", None))
+
+    def for_track(self, track: str | None) -> "Config":
+        """This config under ``track``'s rules: None = regular (unchanged); "power_pool" =
+        ``power_pool`` (ConfigError when the section is missing)."""
+        if track is None:
+            return self
+        if track != "power_pool":
+            raise ConfigError(f"unknown track {track!r}")
+        pp = self.power_pool
+        if pp is None:
+            raise ConfigError("a Power Pool alpha needs a 'power_pool' section in the "
+                              "thresholds config")
+        g = self.gates
+        ignored = tuple(dict.fromkeys(g.brain_checks_ignored + pp.relaxed_checks))
+        gates = dataclasses.replace(
+            g, sharpe_min=pp.sharpe_min if pp.sharpe_min is not None else g.sharpe_min,
+            brain_checks_ignored=ignored,
+            submission_checks=tuple(c for c in g.submission_checks
+                                    if c not in pp.alpha_checks and c not in ignored),
+            omit_gates=tuple(dict.fromkeys(g.omit_gates + pp.omit_gates)))
+        return dataclasses.replace(self, gates=gates)
 
     def for_settings(self, region: str, delay: int | None = None) -> "Config":
         """This config with the gate overrides for ``region`` (then ``region/D<delay>``)."""
@@ -407,7 +454,28 @@ def config_from_dict(raw: Any, source: str = "<dict>") -> Config:
                         for k, (lo, hi) in REGION_GATE_KEYS.items() if k in over}
 
     return Config(gates, risk, diversity, auditor, holdout, simulator, source=source,
-                  repair=RepairPolicy(near_miss, rn_gap, flip_sr, flip_cost), regions=regions)
+                  repair=RepairPolicy(near_miss, rn_gap, flip_sr, flip_cost), regions=regions,
+                  power_pool=_power_pool(raw))
+
+
+OWN_GATES = ("sharpe", "fitness", "turnover_range", "self_correlation", "sub_universe")
+
+
+def _power_pool(raw: dict) -> PowerPoolPolicy | None:
+    """Optional section ``power_pool`` (Power Pool alphas' rules); missing = None."""
+    if "power_pool" not in raw:
+        return None
+    pp = raw.get("power_pool") or {}
+    if not isinstance(pp, dict):
+        raise ConfigError("section 'power_pool' must be a mapping")
+    omit = _opt_names(pp, "power_pool", "omit_gates")
+    if set(omit) - set(OWN_GATES):
+        raise ConfigError(f"power_pool.omit_gates may name only {list(OWN_GATES)}")
+    return PowerPoolPolicy(
+        sharpe_min=_num(pp, "power_pool", "sharpe_min") if "sharpe_min" in pp else None,
+        relaxed_checks=_opt_names(pp, "power_pool", "relaxed_checks"),
+        omit_gates=omit,
+        alpha_checks=_opt_names(pp, "power_pool", "alpha_checks"))
 
 
 POOL_ADMITS = ("accept", "submitted")

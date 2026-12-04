@@ -152,6 +152,29 @@ investability:                      # BRAIN's LOW_INVESTABILITY_CONSTRAINED_SHAR
     step: {}
   - lever: model_repair
     step: {}
+japan:                              # BRAIN's LOW_ASI_JPN_SHARPE: the ASI alpha must also hold
+  # on the region's Japanese stocks (value = their Sharpe, limit 1.0). Own class since
+  # 2026-12-03 (owner). Memory (ASI repairs of parents failing it, median change): a smaller
+  # universe +0.15 (2 of 7 fixed), lengthening windows +0.21 (2), SLOW +0.11 (9), planned
+  # blends +0.52 (7, none fixed), STATISTICAL +0.02 (10); lowered it: liquidity tilt -0.50,
+  # hump -0.76, restrict_to_liquid_fields -0.98, breadth blends -0.20 (feasibility leaves
+  # those out). Run rs20261203055645: an EPS-minus-reversal alpha (Sharpe 2.87, Japan 0.38)
+  # had its parts measured alone: EPS part Japan -0.08, reversal part 1.02; dropping the
+  # part that fails Japan comes first.
+  - lever: drop_weak_legs
+    step: {}
+  - lever: reweight_legs
+    step: {}
+  - lever: change_universe          # ASI: MINVOL1M -> MINVOL10M
+    step: {}
+  - lever: lengthen_ts_window
+    step: {factor: 2}
+  - lever: neutralize_slow
+    step: {}
+  - lever: blend_other_dataset
+    step: {}
+  - lever: model_repair
+    step: {}
 sub_universe:                       # the alpha must also work on the larger, liquid names
   # 2026-11-27 (owner): BRAIN's limit is a share of the alpha's own Sharpe (EUR TOP2500 0.52).
   # A part measured alone with too little large-cap Sharpe (EUR price-to-cash-flow score:
@@ -160,6 +183,11 @@ sub_universe:                       # the alpha must also work on the larger, li
   # memory a size tilt never raised the sub-universe Sharpe (13 children, at most +0.06)
   - lever: drop_weak_legs
     step: {}
+  # 2026-12-01: the size tilt on a blend's base part only (A x (0.25 + rank(cap)) + w x B).
+  # EUR low-vol/value lineage r03a265_001: the whole-alpha tilt cut the base 1.78 -> 0.82,
+  # while its breadth blends reached Sharpe 2.99 at sub-universe ratio 0.37 (needs 0.52)
+  - lever: tilt_base_part
+    step: {field: cap, offset: 0.25}
   - lever: size_tilt                # x (0.25 + rank(cap)), uncentred. EUR reversal rescues
     step: {field: cap, offset: 0.25}  # (2026-11-15): sub-universe / full Sharpe 0.43 -> 0.54
                                     # (BRAIN's cutoff ~0.52 x own Sharpe) and the recent years
@@ -283,6 +311,9 @@ prod_correlation:                   # BRAIN's PROD_CORRELATION: too close to pro
         short interest borrow holdings fund
                                     # (2026-11-15): peer group, tilt, horizon and neutralization
                                     # kept it at 0.70-0.76; a third analyst blend 0.720, half 0.645
+                                    # (2026-12-02): vector_neut against momentum, reversal, size or
+                                    # volume moved 0.93/0.82/0.80 by <= 0.01 (rescue_20261201_vector_neut):
+                                    # no factor-removal lever
   - lever: differentiate_from_production
     step: {}
   - lever: recipe_blend             # mechanical: the partner of an accepted blend in this

@@ -104,7 +104,8 @@ operators:
   - vec_stddev(x)                 # consultant
 
 # Group identifiers that may be passed to group_* operators.
-groups: [sector, industry, subindustry, market, exchange, country]
+# currency added 2026-12-02: BRAIN's Power Pool page lists it with the others as a grouping field
+groups: [sector, industry, subindustry, market, exchange, country, currency]
 
 # Datafields that are always accepted. Everything else must come from the datafield
 # catalog the user supplies (--datafields). Without a catalog, other names are accepted
@@ -130,3 +131,16 @@ extra_keywords:
 # Bare words that are values, not datafields.
 # BRAIN's own docs write both true/false and True/False.
 constants: ["nan", "true", "false", "True", "False", "gaussian", "uniform", "cauchy"]
+
+# Power Pool eligibility shape, from BRAIN's documentation page "Power Pool Alphas"
+# (Learn > Documentation, read 2026-12-02): "Number of total operators, including repeat
+# operators <= 8 (ts_backfill and group_backfill are not counted)" and "Number of unique
+# data fields (excluding grouping fields) <= 3, grouping fields: country, industry,
+# subindustry, currency, market, sector, exchange". Operators are counted as for
+# max_operators above (calls plus arithmetic/comparison operators). Price/volume fields
+# (close, vwap, ...) count as data fields here: the page excludes only grouping fields.
+power_pool:
+  max_operators: 8
+  max_data_fields: 3
+  exempt_operators: [ts_backfill, group_backfill]
+  grouping_fields: [country, industry, subindustry, currency, market, sector, exchange]

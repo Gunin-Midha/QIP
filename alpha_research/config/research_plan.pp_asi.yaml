@@ -1,0 +1,68 @@
+# Power Pool theme plan: ASI / delay 1, Dec'26 (owner 2026-12-02).
+#
+# BRAIN's theme announcement: ASI region, delay 1, 23 Nov - 20 Dec 2026; the stipend needs at
+# least 5 tagged Power Pool alphas. A plan with a `power_pool` block makes a theme run:
+#   - every arm and seed gets track: power_pool and max_trade ON;
+#   - alphas are judged by thresholds.yaml `power_pool` (Sharpe >= 1.0, no fitness bar,
+#     turnover / sub-universe / robust universe / Japan / concentration / production and
+#     Power Pool correlation still gates);
+#   - every alpha must fit BRAIN's shape (<= 8 operators, <= 3 data fields;
+#     config/fastexpr.yaml power_pool) before it reaches BRAIN, Generator, Critic and Repair
+#     Agent alike, and carries its submission description in the hypothesis
+#     (Idea / Rationale for data used / Rationale for operators used);
+#   - no region rotation, no Arm Designer: the run stays on these arms.
+# Run: PYTHONPATH=src python3 -m alpha_research.cli research \
+#        --plan config/research_plan.pp_asi.yaml --max-simulations 80 --per-round 8 --rounds 10
+#
+# What our ASI probes showed (2026-12-02, 32 hand alphas, max_trade ON): Japan robustness
+# (LOW_ASI_JPN_SHARPE >= 1.0) is the check most ideas fail; slow fundamental changes ranked
+# within country passed it (operating-profit trend, Sharpe 2.25, submitted), loan-rate
+# variance passed it but missed the robust universe by a little; analyst revisions, ARM,
+# model138 and the theme's news/sentiment datasets were weak (|Sharpe| <= 0.6) or failed
+# Japan. Blending with an alpha already submitted to the Power Pool failed production
+# correlation (LL8E3JL6). Hypotheses name no fields: the Generator picks them from the
+# arm's catalog listing.
+power_pool:
+  theme: "ASI D1 Dec'26"
+  ends: 2026-12-20
+  max_trade: ON
+  notes: "Stipend needs >= 5 tagged Power Pool alphas on the ASI thematic leaderboard."
+
+defaults:
+  start_date: 2014-01-01
+  end_date: 2023-12-31
+  truncation: 0.08
+
+regions:
+  ASI:
+    settings: {universe: MINVOL1M, neutralization: INDUSTRY, decay: 4}
+    catalogs:
+      1: ../captures/consultant_catalogs/datafields_asi_minvol1m_d1.json
+    arms:
+      - dataset: fundamental23
+        delay: 1
+        settings: {decay: 4}
+        hypotheses:
+          - "Improving operating efficiency: firms whose profitability, cash generation or asset turnover improves against their own past year are re-rated over the following months. Use a year-on-year change of a ratio of two same-currency balance-sheet or income items, ranked within country. Our probes: the operating-profit trend passed Japan robustness; plain ratio levels did not. A slow-factor neutralization (SLOW) kept Japan robustness in our probes where COUNTRY lowered it."
+          - "Balance-sheet discipline: firms that shrink working capital or debt relative to assets while keeping sales tend to outperform; one change of one ratio over a year, ranked within country, nothing more."
+      - dataset: shortinterest3
+        delay: 1
+        settings: {decay: 4}
+        hypotheses:
+          - "Unstable lending terms: when the cost or quantity of borrowing a stock swings a lot, informed short sellers are active and the stock underperforms. Measure the variability of a lending-cost or utilization field over a few months (the fields hold several values per stock-day: vec_avg first), negative, ranked within exchange or country. Our probes: Japan robustness passed; the robust-universe check missed by a little, so weight toward liquid names or use a slightly larger universe."
+          - "Lending supply drying up: a falling quantity of shares available to lend, against a stable or rising demand, marks informed bearish positioning; rank the change of supply against demand over a month, negative, within country."
+      - dataset: model110
+        delay: 1
+        settings: {decay: 6}
+        hypotheses:
+          - "One component, not the composite: take a single quality or growth component of the dataset (not its heavily used headline score), its change over a quarter, ranked within country; components move slowly and are less used in production."
+      - dataset: pv1
+        delay: 1
+        settings: {decay: 6}
+        hypotheses:
+          - "Liquidity-adjusted reversal kept slow: large moves on low volume relative to the stock's own history reverse over the next weeks; one price change scaled by one volume measure, smoothed, ranked within country. Keep turnover low (decay, smoothing): fast price signals failed the robust universe in our probes."
+      - dataset: mmp_nlp_sentiment
+        delay: 1
+        settings: {decay: 6}
+        hypotheses:
+          - "Theme data, slow tone: the news tone of a company over a month, against its own last year, carries the drift after news; one tone field, backfilled, change against its own history, ranked within country. A raw daily tone was weak in our probes, so use the slow change."

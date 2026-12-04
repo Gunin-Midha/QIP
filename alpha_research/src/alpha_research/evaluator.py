@@ -52,6 +52,7 @@ FAILURE_PRIORITY = (
     "fitness",
     "recent_sharpe",
     "investability",
+    "japan",
     "sub_universe",
     "concentration",
     "drawdown",
@@ -92,9 +93,13 @@ BRAIN_CHECK_TO_CLASS = {
     # factor neutralizations, backfill) lowered or kept the ratio. Slowing levers come first.
     "LOW_INVESTABILITY_CONSTRAINED_SHARPE": "investability",
     # ASI: the alpha must also hold on the region's Japanese stocks (value = their Sharpe,
-    # limit 1.0). A sub-universe question too; as class "other" it had no levers and blocked
-    # every repair of the best ASI lead in run rs20261125111614 (owner 2026-11-25)
-    "LOW_ASI_JPN_SHARPE": "sub_universe",
+    # limit 1.0). As "other" it had no levers (owner 2026-11-25: -> sub_universe); its own
+    # class since 2026-12-03 (owner): over ASI repairs in memory the sub-universe levers that
+    # lean to liquid names lowered it (liquidity tilt -0.50, hump -0.76, liquid fields -0.98,
+    # breadth blends -0.20 median), a smaller universe raised it (+0.15, 2 of 7 fixed), and
+    # parts measured alone showed which part carries Japan (analyst4 EPS part -0.08, its
+    # reversal part 1.02, the blend 0.38).
+    "LOW_ASI_JPN_SHARPE": "japan",
     # GLB: the alpha must also hold in each of the region's parts (value = that part's
     # Sharpe, limit 1.0). As "other" these blocked every GLB repair: 28-29 of our 29 GLB
     # alphas failed each of them by 2026-11-25 (owner 2026-11-25)
@@ -167,8 +172,9 @@ def gates_for(result: ResultRecord, config: Config):
     g = config.gates
     if not g.limits_from_brain:
         return g
+    ignored = set(g.brain_checks_ignored)   # a check that is no gate sets no limit either
     limits = {key: (result.check_values.get(check) or {}).get("limit")
-              for key, check in BRAIN_LIMIT_FOR.items()}
+              for key, check in BRAIN_LIMIT_FOR.items() if check not in ignored}
     return dataclasses.replace(g, **{k: v for k, v in limits.items() if v is not None})
 
 
@@ -180,9 +186,9 @@ OWN_GATE_CHECKS = {"sharpe": ("LOW_SHARPE",), "fitness": ("LOW_FITNESS",),
                    "sub_universe": ("LOW_SUB_UNIVERSE_SHARPE",)}
 
 
-def _brain_verdict(gate: GateResult, checks: dict) -> GateResult:
+def _brain_verdict(gate: GateResult, checks: dict, ignored=()) -> GateResult:
     names = OWN_GATE_CHECKS.get(gate.name)
-    if not names or not all(n in checks for n in names):
+    if not names or not all(n in checks for n in names) or set(names) & set(ignored):
         return gate
     ok = all(checks[n] for n in names)
     return GateResult(gate.name, ok, gate.value, gate.threshold,
@@ -267,7 +273,9 @@ def run_gates(result: ResultRecord, config: Config) -> list[GateResult]:
         gates.append(GateResult("sub_universe", sub >= cutoff, sub, cutoff,
                                 ">= cutoff from result"))
     if g.brain_checks_only:
-        gates = [_brain_verdict(x, result.checks or {}) for x in gates]
+        gates = [_brain_verdict(x, result.checks or {}, g.brain_checks_ignored) for x in gates]
+    if g.omit_gates:   # e.g. fitness for Power Pool alphas (Config.for_track)
+        gates = [x for x in gates if x.name not in g.omit_gates]
 
     if g.use_brain_checks:
         ignored, submission = set(g.brain_checks_ignored), set(g.submission_checks)

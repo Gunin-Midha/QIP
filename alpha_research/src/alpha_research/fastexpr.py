@@ -353,6 +353,34 @@ def _parse_signature(sig: str) -> OperatorSpec:
 
 
 @dataclass(frozen=True)
+class PowerPoolRules:
+    """BRAIN's Power Pool shape limits (config/fastexpr.yaml ``power_pool``)."""
+    max_operators: int
+    max_data_fields: int
+    exempt_operators: frozenset[str]
+    grouping_fields: frozenset[str]
+
+    @classmethod
+    def from_dict(cls, raw) -> "PowerPoolRules | None":
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ConfigError("fastexpr spec: 'power_pool' must be a mapping")
+        out = {}
+        for key in ("max_operators", "max_data_fields"):
+            v = raw.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ConfigError(f"fastexpr spec: power_pool.{key} must be a positive integer")
+            out[key] = v
+        for key in ("exempt_operators", "grouping_fields"):
+            v = raw.get(key) or []
+            if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
+                raise ConfigError(f"fastexpr spec: power_pool.{key} must be a list of names")
+            out[key] = frozenset(x.lower() if key == "exempt_operators" else x for x in v)
+        return cls(**out)
+
+
+@dataclass(frozen=True)
 class FastExprSpec:
     operators: dict[str, OperatorSpec]
     groups: frozenset[str]
@@ -367,6 +395,8 @@ class FastExprSpec:
     # ('Unknown attribute "std"' for ts_backfill(x, 5, std=2.0), 2026-11-28: any other
     # name outside the signature is an error)
     extra_keywords: dict = field(default_factory=dict)
+    # Power Pool eligibility shape (config/fastexpr.yaml ``power_pool``); None = not set
+    power_pool: "PowerPoolRules | None" = None
 
     @classmethod
     def load(cls, path: str | Path) -> "FastExprSpec":
@@ -414,7 +444,8 @@ class FastExprSpec:
         if unknown:
             raise ConfigError(f"fastexpr spec: 'extra_keywords' names unknown operators {unknown}")
         return cls(ops, sets["groups"], sets["base_fields"], sets["constants"], limit,
-                   frozenset(reserved), {k: frozenset(v) for k, v in extra.items()})
+                   frozenset(reserved), {k: frozenset(v) for k, v in extra.items()},
+                   PowerPoolRules.from_dict(raw.get("power_pool")))
 
     def signatures(self) -> list[str]:
         return [op.signature for op in self.operators.values()]
@@ -694,3 +725,62 @@ def analyze(expression: str, spec: FastExprSpec, *,
                     operators_used=tuple(sorted(w.operators)),
                     fields_used=tuple(sorted(w.fields)),
                     depth=depth, n_calls=w.n_calls)
+
+
+# ---------------------------------------------------------------------------
+# Power Pool shape
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PowerPoolShape:
+    """An alpha measured against BRAIN's Power Pool shape limits. ``operators`` is None
+    when the expression does not parse."""
+    operators: int | None
+    data_fields: tuple[str, ...]
+    problems: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def _pp_operators(node, exempt: frozenset[str]) -> int:
+    """As ``_operators``, without the calls Power Pool does not count (their arguments
+    still count)."""
+    if isinstance(node, Assign):
+        return _pp_operators(node.value, exempt)
+    if isinstance(node, Unary):
+        return 1 + _pp_operators(node.operand, exempt)
+    if isinstance(node, Binary):
+        return 1 + _pp_operators(node.left, exempt) + _pp_operators(node.right, exempt)
+    if isinstance(node, Call):
+        own = 0 if node.name.lower() in exempt else 1
+        return own + sum(_pp_operators(a, exempt) for a in node.args) \
+            + sum(_pp_operators(v, exempt) for _, v in node.kwargs)
+    return 0
+
+
+def power_pool_shape(expression: str, spec: FastExprSpec, *,
+                     datafields: Collection[str] | Mapping[str, str | None] | None = None
+                     ) -> PowerPoolShape:
+    """Operators (repeats counted, exempt ones left out) and distinct data fields
+    (grouping fields left out) against ``spec.power_pool``. Validator errors count as
+    problems too: an alpha BRAIN would refuse is not Power Pool eligible."""
+    rules = spec.power_pool
+    if rules is None:
+        raise ConfigError("fastexpr spec has no 'power_pool' section")
+    try:
+        stmts = parse(expression)
+    except FastExprError as exc:
+        return PowerPoolShape(None, (), (str(exc),))
+    n = sum(_pp_operators(st, rules.exempt_operators) for st in stmts)
+    a = analyze(expression, spec, datafields=datafields)
+    fields = tuple(f for f in a.fields_used if f not in rules.grouping_fields)
+    problems = list(a.errors)
+    if n > rules.max_operators:
+        problems.append(f"{n} operators, Power Pool allows {rules.max_operators} "
+                        f"({', '.join(sorted(rules.exempt_operators))} not counted)")
+    if len(fields) > rules.max_data_fields:
+        problems.append(f"{len(fields)} data fields ({', '.join(fields)}), Power Pool allows "
+                        f"{rules.max_data_fields}")
+    return PowerPoolShape(n, fields, tuple(problems))

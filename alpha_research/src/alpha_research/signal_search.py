@@ -74,6 +74,11 @@ class ScanConfig:
     # descriptions that say the field is no signal (a flag, a calendar value, a raw price
     # level); case-insensitive regular expressions searched in BRAIN's description
     skip_descriptions: tuple[str, ...] = ()
+    # field ids that say the same (searched case-insensitively in the id): run
+    # rs20261201104715 scanned industry_classification_level2 (Sharpe -3.28: an industry
+    # code ranked as a number), china_top1000_method2_grouping20 and
+    # sector_dividend_currency_code_nogics, whose descriptions matched no pattern
+    skip_names: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw) -> "ScanConfig":
@@ -109,18 +114,20 @@ class ScanConfig:
                 raise ConfigError("agents config: field_scan.forms must be a list of "
                                   "expressions containing {f}")
             kw["forms"] = tuple(forms)
-        if "skip_descriptions" in raw:
-            v = raw["skip_descriptions"]
+        for key in ("skip_descriptions", "skip_names"):
+            if key not in raw:
+                continue
+            v = raw[key]
             if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
-                raise ConfigError("agents config: field_scan.skip_descriptions must be a list "
+                raise ConfigError(f"agents config: field_scan.{key} must be a list "
                                   "of regular expressions")
             for x in v:
                 try:
                     re.compile(x)
                 except re.error as exc:
-                    raise ConfigError(f"agents config: field_scan.skip_descriptions: bad "
+                    raise ConfigError(f"agents config: field_scan.{key}: bad "
                                       f"pattern {x!r}: {exc}") from None
-            kw["skip_descriptions"] = tuple(v)
+            kw[key] = tuple(v)
         if "vector_wrap" in raw:
             if not isinstance(raw["vector_wrap"], str) or not raw["vector_wrap"]:
                 raise ConfigError("agents config: field_scan.vector_wrap must be an operator")
@@ -205,6 +212,11 @@ def root_kind(c, result, bar: float, mirrors: bool,
     rn = risk_neutralized_sharpe(result)
     rn = rn if isinstance(rn, (int, float)) and rn > 0 else None
     if raw is not None and cfg.strong_fixes and raw >= cfg.strong_share * bar:
+        if c.lever == SCAN_LEVER:
+            # a field scan has no hypothesis: no blends (owner 2026-12-01); its field goes
+            # to the Generator, and the scan itself gets only factor neutralizations
+            return "grid", (f"usable Sharpe {raw:.2f} >= {cfg.strong_share:g} x bar {bar:g}, "
+                            f"but a field scan has no hypothesis: neutralizations only")
         return "strong", f"usable Sharpe {raw:.2f} >= {cfg.strong_share:g} x bar {bar:g}"
     best = max([x for x in (raw, rn) if x is not None], default=None)
     if best is not None and cfg.grid_fixes and cfg.grid_levers \
@@ -269,6 +281,7 @@ def choose_fields(meta: Mapping[str, dict], spec, generator_config, taken: Colle
     crowded, heavy = crowd_sets(dict(meta), generator_config, spec.base_fields)
     taken = set(taken)
     skip = [re.compile(p, re.IGNORECASE) for p in cfg.skip_descriptions]
+    skip_id = [re.compile(p, re.IGNORECASE) for p in cfg.skip_names]
     facts = dataset_facts(dict(meta))
     by_ds: dict[str, list[str]] = {}
     for f, m in meta.items():
@@ -281,7 +294,7 @@ def choose_fields(meta: Mapping[str, dict], spec, generator_config, taken: Colle
         if isinstance(cov, (int, float)) and 0 < cov < cfg.min_coverage:
             continue
         desc = m.get("description") or ""
-        if any(p.search(desc) for p in skip):
+        if any(p.search(desc) for p in skip) or any(p.search(f) for p in skip_id):
             continue
         by_ds.setdefault(m.get("dataset") or "unknown", []).append(f)
     if not by_ds:
@@ -332,11 +345,15 @@ def scan_expressions(field_name: str, meta: Mapping[str, dict], cfg: ScanConfig)
 
 
 def scan_lines(scans: Mapping[str, float], meta: Mapping[str, dict], dataset: str | None,
-               cfg: ScanConfig, known: Collection[str] | None = None) -> list[tuple[str, float]]:
+               cfg: ScanConfig, known: Collection[str] | None = None,
+               mirrors: bool = True) -> list[tuple[str, float]]:
     """(field, signed Sharpe) for the Generator: scanned fields with |Sharpe| >=
-    ``show_min_sharpe``, the arm's dataset first, then strongest; at most ``show_max``."""
+    ``show_min_sharpe``, the arm's dataset first, then strongest; at most ``show_max``.
+    Where flips do not mirror (``mirrors`` False, CHN: short selling is restricted) only
+    positive results are shown: the opposite of a negative field is not its mirror there."""
     rows = [(f, s) for f, s in scans.items()
-            if abs(s) >= cfg.show_min_sharpe and (known is None or f in known)]
+            if abs(s) >= cfg.show_min_sharpe and (known is None or f in known)
+            and (mirrors or s > 0)]
     rows.sort(key=lambda fs: ((meta.get(fs[0]) or {}).get("dataset") != dataset,
                               -abs(fs[1]), fs[0]))
     return rows[:cfg.show_max]

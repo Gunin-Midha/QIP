@@ -1541,3 +1541,73 @@ generation-only models (README "Signal search"). Dry run on a memory copy: 16 st
 110 grid roots have no child; scan picks for USA/GLB/AMR checked by hand (flags, dates,
 names, codes and price levels filtered out by `skip_descriptions`).
 
+
+## Parallel fetching of finished alphas (2026-12-01)
+
+Run `rs20261201142615` sent a new alpha to BRAIN only every 3-5 minutes. When BRAIN
+finished an alpha, the client fetched its pieces one after another: the alpha, yearly
+stats, daily PnL, self-correlation (up to 60 s) and /check (up to 60 s). The simulator
+waited for all of that before it polled, decided or replaced any other alpha. Now
+`RealBrainClient._fetch_all` fetches the pieces at the same time, keeping the result and
+note order. `Simulator._loop_concurrent` polls each alpha on its own thread at its own
+cadence, so a finished alpha's fetch runs while the others continue. Memory, results and
+callbacks stay on the main thread. Concurrent 401s log in once (`BrainSession._login_once`).
+Switch: `brain.yaml` `parallel_fetch`. Tests: `tests/test_parallel_fetch.py`.
+
+
+## vector_neut test (2026-12-02)
+
+Eight hand variants (`candidates/rescue_20261201_vector_neut.json`) took a known factor out of alphas that fail PROD_CORRELATION with `vector_neut(zscore(x), zscore(factor))`. BRAIN's values after recheck: CHN retail flow 0.93 -> 0.923 (vs 5-day reversal), 0.927 (vs abnormal volume), 0.854 (vs reversal + STATISTICAL, Sharpe 3.70); GBR value 0.819 -> 0.821 (vs size); DEU EBIT upgrades 0.803 -> 0.792 (vs 3-month momentum). GBR value vs 12-month momentum failed SELF_CORRELATION (0.7034 vs a submitted GBR alpha), DEU + STATISTICAL dropped to Sharpe 1.48, EUR reversal vs 5-day reversal fitness 0.68. Conclusion: the production overlap is in the signal, not in a common factor; only new information (a part from another, less-used dataset) has lowered it. Into the agents: generator `all` lesson (gen-v20), Repair Agent `differentiate_from_production` instruction (repair-v14), playbook note; no factor-removal lever.
+
+
+## Power Pool theme runs (2026-12-02)
+
+Why: four rounds of hand probes for the ASI D1 Power Pool theme (32 alphas) found one
+submitted alpha (`Jj3oN3Oe`); the blend `LL8E3JL6` passed every check at simulation and was
+refused on PROD_CORRELATION because it reused the submitted alpha's profit trend. Owner: make
+the pipeline produce Power Pool alphas, as separate theme runs, with production correlation
+kept as a gate.
+
+Built: `CandidateRecord.track`; plan block `power_pool` (`load_theme`), which tags every arm
+and seed and pins the run to the plan's regions; `Config.for_track` with thresholds.yaml
+`power_pool` (Sharpe 1.0, fitness omitted, regular recency/returns checks relaxed, Power Pool
+correlation an alpha gate); shape and description checks in the Generator (gen-v21), after
+the Critic, and in the Repair Agent (repair-v15); accepts tagged `power_pool_accept` with a
+description ready to paste (`cli power-pool`, report key `power_pool`). Power Pool and
+regular alphas never credit each other's arms. Plan `config/research_plan.pp_asi.yaml`.
+Tests: `tests/test_power_pool_track.py` (18).
+
+## Power Pool focus (2026-12-02)
+
+Run `rs20261202154525` (plan pp_asi) sent none of its 8 round-1 alphas to BRAIN: they never
+reached the Critic. The Generator's structure rule for regular alphas (at least two signal
+sources, at least one field not heavily used) refused what the plan asks for. Replaying our
+32 ASI probe alphas through the Generator's checks passed 5; the submitted `Jj3oN3Oe` shape
+(ebit / assets: 2,493 and 6,078 BRAIN alphas) was refused, and so was every single-field
+probe (loan-rate variance, Sharpe 1.88). Round 2's survivors had an analyst69 field bolted
+onto a loan-rate signal to get past the rule.
+
+Changes, for track `power_pool` only (regular runs keep their rules):
+- Generator (gen-v22): no structure rule, no blend slots or blend partners, crowding worded
+  as advice on the form, the description template in the reply format, and
+  `generator.yaml` `power_pool_lessons` (from the probes) plus the region guide in place of
+  the category lessons and the Lesson Writer's (both from regular alphas, which advise blends).
+  Replay: 31 of 32 probes pass (the one left reads only an identifier-role field).
+- Every agent's model in a theme run gets the Power Pool bar and rules in its context
+  (`prompts.power_pool_rules`): Sharpe 1.0, no fitness bar, which BRAIN checks are relaxed and
+  which stay gates, the shape, one idea per alpha, the description form. BRAIN's relaxed
+  limits are left out of the "bar seen on our alphas" lines.
+- Repair Agent: no blend levers, breadth blends, Blend Planner or partner tests for Power Pool
+  alphas; a strong Power Pool root gets grid levers (factor neutralizations).
+- The regular pipeline is kept apart: lever learning in a regular run reads regular repairs
+  only, a theme run writes no lessons and regular lessons leave Power Pool alphas out, and
+  region rotation counts regular simulations only.
+
+Tests: `tests/test_power_pool_focus.py` (7).
+
+## ASI Japan robustness as its own repair class (2026-12-03)
+
+Theme run `rs20261203055645` (ASI Power Pool, 73 simulations) showed that BRAIN's Japan check (LOW_ASI_JPN_SHARPE, Sharpe >= 1.0 on the region's Japanese stocks) decides most ASI alphas: Qwen's EPS-estimate-minus-reversal alpha reached Sharpe 2.87 but Japan 0.38; its parts measured alone gave EPS -0.08 and reversal 1.02. The check was mapped to `sub_universe`, whose liquidity levers lower it. Memory (ASI repairs of parents failing Japan, median change in Japan Sharpe): smaller universe +0.15 (2 of 7 fixed), longer windows +0.21, SLOW +0.11, planned blends +0.52; liquidity tilt -0.50, hump -0.76, restrict_to_liquid_fields -0.98, breadth blends -0.20. Pass rate by ASI dataset: chart_cnn_alpha 4/5, shortinterest3 9/20, fundamental23 11/83, pv1 3/32, analyst4 1/28.
+
+Built: class `japan` (evaluator, schemas, priority after investability), playbook entry, `repair.feasibility.japan_harmful_levers`, `legs.part_weakness(check=)` used by `drop_weak_legs` when Japan fails, Blend Planner class, repair/strategy class texts (repair-v16, strategy-v8), operator spotlight rule, ASI region lesson and ASI Power Pool lesson (gen-v23). Tests: `tests/test_japan_class.py`.
+

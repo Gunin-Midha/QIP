@@ -372,6 +372,7 @@ _FAILURE_ADVICE = {
     "self_correlation": "self-correlation is the most common failure: the pool already has these ideas; use different datasets or operators",
     "sub_universe": "sub-universe Sharpe is the most common failure: the signal only works in illiquid names; prefer liquid fields",
     "investability": "investability-constrained Sharpe is the most common failure: the alphas trade too fast for BRAIN's trading limits; prefer slower signals (longer windows, decay) on liquid names",
+    "japan": "Japan robustness (ASI) is the most common failure: the signals do not hold on Japanese stocks; in ASI price/volume reversals, short interest and chart-pattern model scores passed it most often, analyst estimate data almost never",
     "concentration": "weight concentration is the most common failure: rank or winsorize before combining",
     "drawdown": "drawdown is the most common failure: volatility-scale the signal",
     "recent_sharpe": "recent-years Sharpe is the most common failure: the signals have faded lately; prefer less crowded fields and test robustness to the recent regime",

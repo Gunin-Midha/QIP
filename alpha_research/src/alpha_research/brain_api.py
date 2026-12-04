@@ -63,6 +63,7 @@ import http.cookiejar
 import json
 import math
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -74,6 +75,7 @@ from typing import Callable, Protocol
 import yaml
 
 from .brain_client import BrainLoginRequired, SimulationQuotaExhausted, SubmissionRejected
+from . import power_pool
 from .config import ConfigError
 from .schemas import CandidateRecord
 
@@ -132,6 +134,14 @@ class BrainApiConfig:
     # check_login before each poll; BRAIN is asked at most every login_check_every_seconds)
     login_margin_seconds: float | None = None
     login_check_every_seconds: float = 600.0
+    # fetch a finished alpha's pieces (alpha, recordsets, self-correlation, checks) at the
+    # same time, and let the simulator poll each alpha on its own thread so one alpha's slow
+    # fetch never holds the others back (2026-12-01: fetching was the batch's bottleneck)
+    parallel_fetch: bool = True
+    # set each alpha's description on BRAIN (PATCH /alphas/<id>, regular.description) before
+    # its checks are fetched: BRAIN computes PROD/SELF correlation only for an alpha with a
+    # description (owner 2026-12-03). Text: power_pool.brain_description(candidate).
+    send_description: bool = True
 
 
 _CANDIDATE_SETTINGS = {"region", "universe", "delay", "decay", "neutralization", "truncation"}
@@ -164,7 +174,8 @@ def brain_config_from_dict(raw, source: str = "<dict>") -> BrainApiConfig:
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ConfigError(f"{source}: quota_reserve must be a non-negative integer, got {v!r}")
         kw["quota_reserve"] = v
-    for key in ("fetch_self_correlation", "fetch_submission_check"):
+    for key in ("fetch_self_correlation", "fetch_submission_check", "parallel_fetch",
+                "send_description"):
         if key in raw:
             if not isinstance(raw[key], bool):
                 raise ConfigError(f"{source}: {key} must be true or false")
@@ -350,6 +361,10 @@ class BrainSession:
         # a saved session counts as logged in; BRAIN's 401 on the first request logs in again
         self.authenticated = bool(getattr(transport, "restored", False))
         self.restored = self.authenticated
+        # requests may come from several threads (parallel fetches): one login at a time,
+        # and a thread whose 401 came before another thread's new login does not log in again
+        self._auth_lock = threading.RLock()
+        self._logins = 0
 
     def url(self, path: str, params: dict | None = None) -> str:
         url = path if path.startswith(self.api_root) else self.api_root + "/" + path.lstrip("/")
@@ -395,6 +410,7 @@ class BrainSession:
 
     def _logged_in(self) -> None:
         self.authenticated = True
+        self._logins += 1
         save = getattr(self.transport, "save_session", None)
         if save is not None:
             save()
@@ -404,17 +420,24 @@ class BrainSession:
         if not self.authenticated:
             self.authenticate()
 
+    def _login_once(self, seen: int) -> None:
+        """Log in, unless another thread logged in since this one saw login ``seen``."""
+        with self._auth_lock:
+            if self._logins == seen:
+                self.authenticate()
+
     def request(self, method: str, path: str, *, json_body=None,
                 params: dict | None = None) -> Response:
         if not self.authenticated:
-            self.authenticate()
+            self._login_once(self._logins)
         url = self.url(path, params)
         waited, reauthed, attempt = 0.0, False, 0
         while True:
+            seen = self._logins
             resp = self._send(method, url, json_body)
             if resp.status == 401 and not reauthed:
                 reauthed = True
-                self.authenticate()
+                self._login_once(seen)
                 continue
             if resp.status == 429:
                 quota = simulation_quota(resp.headers)
@@ -500,19 +523,125 @@ def _expect(resp: Response, what: str, *ok: int):
 # ---------------------------------------------------------------------------
 
 def simulation_payload(candidate: CandidateRecord, config: BrainApiConfig) -> dict:
-    return {
-        "type": "REGULAR",
-        "settings": {
-            **config.settings,
-            "region": candidate.region,
-            "universe": candidate.universe,
-            "delay": candidate.delay,
-            "decay": candidate.decay,
-            "neutralization": candidate.neutralization,
-            "truncation": candidate.truncation,
-        },
-        "regular": candidate.expression,
+    settings = {
+        **config.settings,
+        "region": candidate.region,
+        "universe": candidate.universe,
+        "delay": candidate.delay,
+        "decay": candidate.decay,
+        "neutralization": candidate.neutralization,
+        "truncation": candidate.truncation,
     }
+    if candidate.max_trade is not None:
+        # BRAIN's name and values (OPTIONS /simulations "maxTrade": ON/OFF, default OFF)
+        settings["maxTrade"] = candidate.max_trade
+    return {"type": "REGULAR", "settings": settings, "regular": candidate.expression}
+
+
+# headers kept in a capture: never Set-Cookie or anything that could carry the session
+CAPTURE_HEADERS = ("location", "retry-after", "content-type")
+CAPTURE_HEADER_PREFIXES = ("x-ratelimit",)
+
+
+def _capture_reply(resp: "Response", elapsed: float) -> dict:
+    """A reply as saved in a capture: status, the allowed headers, the body (JSON when it
+    parses, else text) and seconds since the capture began."""
+    headers = {k: v for k, v in resp.headers.items()
+               if k in CAPTURE_HEADERS or k.startswith(CAPTURE_HEADER_PREFIXES)}
+    try:
+        body = resp.json()
+    except ValueError:
+        body = resp.body.decode("utf-8", "replace") if resp.body else None
+    return {"status": resp.status, "headers": headers, "body": body,
+            "seconds": round(elapsed, 1)}
+
+
+def capture_multi_simulation(session: "BrainSession", payloads: list[dict], out_dir: Path, *,
+                             max_wait: float = 1800.0, poll_every: float = 5.0,
+                             sleep: Callable[[float], None] = time.sleep,
+                             clock: Callable[[], float] = time.monotonic,
+                             log: Callable[[str], None] = print) -> dict:
+    """Send one multi-simulation (a JSON list of ``simulation_payload`` dicts in a single
+    POST /simulations) and save every raw reply under ``out_dir``, so the multi-simulation
+    format can be read from our own account before the client supports it (owner
+    2026-12-01). The list form, the parent simulation and its ``children`` ids follow
+    BRAIN's web app (``poll`` already recognises ``children``); none of it is assumed
+    further: whatever BRAIN answers, including a refusal, is saved as it is.
+
+    Files: ``submit.json`` (the POST reply), ``parent_polls.json`` (every poll of the
+    parent), ``child_<id>.json`` (every poll of each child), ``alpha_<id>.json`` (each
+    child's alpha), ``summary.json`` (ids, timings, what was found). Returns the summary."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = clock()
+    summary: dict = {"alphas_sent": len(payloads), "accepted": False, "parent": None,
+                     "children": [], "alphas": {}, "notes": []}
+
+    def write(name: str, data) -> None:
+        (out_dir / name).write_text(json.dumps(data, indent=2, default=str) + "\n")
+
+    write("payloads.json", payloads)
+    resp = session.request("POST", "/simulations", json_body=payloads)
+    write("submit.json", _capture_reply(resp, clock() - t0))
+    summary["submit_status"] = resp.status
+    summary["quota_after_submit"] = simulation_quota(resp.headers)
+    location = resp.headers.get("location")
+    if resp.status not in (200, 201, 202) or not location:
+        summary["notes"].append(f"BRAIN did not accept the multi-simulation ({resp.status}): "
+                                f"{resp.detail()}")
+        write("summary.json", summary)
+        return summary
+    summary["accepted"] = True
+    parent = location.rstrip("/").rsplit("/", 1)[-1]
+    summary["parent"] = parent
+    log(f"multi-simulation accepted: parent {parent}, {len(payloads)} alphas")
+
+    def follow(sim_id: str, name: str) -> dict | None:
+        """Poll until BRAIN stops sending Retry-After/progress; every reply is saved."""
+        polls = []
+        while True:
+            r = session.request("GET", f"/simulations/{sim_id}")
+            polls.append(_capture_reply(r, clock() - t0))
+            write(name, polls)
+            body = r.json() if r.status == 200 else None
+            status = str((body or {}).get("status") or "").upper() if isinstance(body, dict) else ""
+            running = r.retry_after() is not None or status in _RUNNING_STATUSES or (
+                isinstance(body, dict) and "progress" in body and not status)
+            if r.status != 200 or not running:
+                return body if isinstance(body, dict) else None
+            if clock() - t0 > max_wait:
+                summary["notes"].append(f"{sim_id}: still running after {max_wait:g}s")
+                return None
+            sleep(r.retry_after() or poll_every)
+
+    final = follow(parent, "parent_polls.json")
+    summary["parent_seconds"] = round(clock() - t0, 1)
+    summary["parent_keys"] = sorted(final) if final else None
+    summary["parent_status"] = (final or {}).get("status")
+    children = (final or {}).get("children")
+    if not isinstance(children, list):
+        summary["notes"].append("the parent's final reply has no 'children' list; see "
+                                "parent_polls.json")
+        write("summary.json", summary)
+        return summary
+    summary["children"] = [str(c) for c in children]
+    log(f"parent finished after {summary['parent_seconds']:.0f}s with "
+        f"{len(children)} children")
+    for child in summary["children"]:
+        body = follow(child, f"child_{child}.json")
+        alpha_id = (body or {}).get("alpha")
+        summary["alphas"][child] = alpha_id
+        if alpha_id:
+            r = session.request("GET", f"/alphas/{alpha_id}")
+            write(f"alpha_{alpha_id}.json", _capture_reply(r, clock() - t0))
+            alpha = r.json() if r.status == 200 else {}
+            stats = (alpha or {}).get("is") or {}
+            log(f"  child {child}: alpha {alpha_id}, Sharpe {stats.get('sharpe')}, "
+                f"fitness {stats.get('fitness')}")
+        else:
+            log(f"  child {child}: no alpha ({(body or {}).get('status') or 'see file'})")
+    summary["seconds"] = round(clock() - t0, 1)
+    write("summary.json", summary)
+    return summary
 
 
 def recordset_rows(body) -> list[dict]:
@@ -692,6 +821,8 @@ def translate(simulation: dict, alpha: dict | None, yearly: dict | None = None,
     if settings.get("startDate") and settings.get("endDate"):
         # read by simulator.brain_period, which checks it against the holdout
         notes.append(f"brain_period: {settings['startDate']}..{settings['endDate']}")
+    if settings.get("maxTrade"):
+        notes.append(f"brain_max_trade: {settings['maxTrade']}")   # what BRAIN simulated with
 
     return {
         "status": "complete",
@@ -763,8 +894,44 @@ class RealBrainClient:
         # checks are fetched (that can take minutes); the simulator sets it for progress lines
         self.on_ready: Callable[[str], None] | None = None
         self.capture_dir = Path(capture_dir) if capture_dir else None
+        # the simulator polls each alpha on its own thread (Simulator._loop_concurrent)
+        self.concurrent_polls = bool(config.parallel_fetch)
         # BRAIN's daily simulation limit from the last submit's headers (simulation_quota)
         self.quota: dict = {}
+        # description to set on BRAIN per simulation id (``describe``), and the ids done
+        self.descriptions: dict[str, str] = {}
+        self._described: set[str] = set()
+        self._describe_lock = threading.Lock()
+
+    def describe(self, brain_sim_id: str, text: str | None) -> None:
+        """Remember the description for ``brain_sim_id``; ``poll`` sets it on BRAIN's
+        alpha before fetching its checks (``send_description``)."""
+        if text and brain_sim_id:
+            self.descriptions[brain_sim_id] = text
+
+    def _set_description(self, sim_id: str, alpha_id: str, notes: list[str]) -> None:
+        """PATCH /alphas/<id> {"regular": {"description": ...}} once per simulation in this
+        process. A refusal or error is a note, never a failed result."""
+        text = self.descriptions.get(sim_id)
+        if not self.config.send_description or not text:
+            return
+        with self._describe_lock:
+            if sim_id in self._described:
+                return
+            self._described.add(sim_id)
+        try:
+            resp = self.session.request("PATCH", f"/alphas/{alpha_id}",
+                                        json_body={"regular": {"description": text}})
+        except (ConnectionError, TimeoutError) as exc:
+            notes.append(f"brain_description_failed: {exc}")
+            self._described.discard(sim_id)
+            return
+        if 200 <= resp.status < 300:
+            notes.append("brain_description: set")
+        else:
+            notes.append(f"brain_description_failed: PATCH returned {resp.status}: "
+                         f"{resp.detail()}")
+            self._described.discard(sim_id)
 
     def quota_stop(self) -> str | None:
         """Why a run should stop before its next round: the daily simulation limit has at
@@ -841,7 +1008,9 @@ class RealBrainClient:
             raise SubmissionRejected(f"BRAIN rejected the simulation ({resp.status}): {resp.detail()}")
         if resp.status not in (200, 201, 202) or not resp.headers.get("location"):
             raise BrainApiError(f"submit returned {resp.status} without a Location header")
-        return resp.headers["location"].rstrip("/").rsplit("/", 1)[-1]
+        sim_id = resp.headers["location"].rstrip("/").rsplit("/", 1)[-1]
+        self.describe(sim_id, power_pool.brain_description(candidate))
+        return sim_id
 
     def poll(self, brain_sim_id: str) -> dict:
         resp = self.session.request("GET", f"/simulations/{brain_sim_id}")
@@ -864,23 +1033,70 @@ class RealBrainClient:
         alpha_id = sim["alpha"]
         if self.on_ready is not None:
             self.on_ready(brain_sim_id)
-        notes: list[str] = []
         base = f"/alphas/{alpha_id}"
-        alpha = self._fetch(brain_sim_id, "alpha", base, notes, required=True)
-        yearly = self._fetch(brain_sim_id, "yearly_stats", f"{base}/recordsets/yearly-stats", notes)
-        daily = self._fetch(brain_sim_id, "daily_pnl", f"{base}/recordsets/daily-pnl", notes)
-        pnl = (None if recordset_rows(daily)
-               else self._fetch(brain_sim_id, "pnl", f"{base}/recordsets/pnl", notes))
-        corr = (self._fetch(brain_sim_id, "self_correlation", f"{base}/correlations/self", notes,
-                            max_wait=self.config.self_correlation_max_wait_seconds)
-                if self.config.fetch_self_correlation else None)
-        check = (self._fetch(brain_sim_id, "check", f"{base}/check", notes,
-                             max_wait=self.config.check_max_wait_seconds)
-                 if self.config.fetch_submission_check else None)
-        raw = translate(sim, alpha, yearly, pnl, corr, daily_pnl=daily, check=check)
-        raw["notes"] = raw["notes"] + [f"brain_alpha_id: {alpha_id}"] + notes
+        sid = brain_sim_id
+        described: list[str] = []
+        self._set_description(sid, alpha_id, described)   # before /check is read
+
+        def daily_and_pnl(notes):
+            daily = self._fetch(sid, "daily_pnl", f"{base}/recordsets/daily-pnl", notes)
+            pnl = (None if recordset_rows(daily)
+                   else self._fetch(sid, "pnl", f"{base}/recordsets/pnl", notes))
+            return daily, pnl
+
+        parts = {
+            "alpha": lambda n: self._fetch(sid, "alpha", base, n, required=True),
+            "yearly": lambda n: self._fetch(sid, "yearly_stats",
+                                            f"{base}/recordsets/yearly-stats", n),
+            "daily": daily_and_pnl,
+            "corr": lambda n: (self._fetch(sid, "self_correlation",
+                                           f"{base}/correlations/self", n,
+                                           max_wait=self.config.self_correlation_max_wait_seconds)
+                               if self.config.fetch_self_correlation else None),
+            "check": lambda n: (self._fetch(sid, "check", f"{base}/check", n,
+                                            max_wait=self.config.check_max_wait_seconds)
+                                if self.config.fetch_submission_check else None),
+        }
+        got, notes = self._fetch_all(parts)
+        (daily, pnl) = got["daily"]
+        raw = translate(sim, got["alpha"], got["yearly"], pnl, got["corr"], daily_pnl=daily,
+                        check=got["check"])
+        raw["notes"] = raw["notes"] + [f"brain_alpha_id: {alpha_id}"] + described + notes
         self._capture(brain_sim_id, "translated", raw)
         return raw
+
+    def _fetch_all(self, parts: dict) -> tuple[dict, list[str]]:
+        """Run each ``parts[name](notes)``: at the same time on threads when
+        ``parallel_fetch`` (the self-correlation and check pieces can each wait a minute for
+        BRAIN), else one after another. Notes come back in the order of ``parts`` either
+        way, and the first error (in that order) is raised once every part has ended."""
+        names = list(parts)
+        notes = {n: [] for n in names}
+        out: dict = {}
+        errors: dict = {}
+
+        def run(name):
+            try:
+                out[name] = parts[name](notes[name])
+            except BaseException as exc:   # re-raised on the calling thread
+                errors[name] = exc
+
+        if self.config.parallel_fetch:
+            threads = [threading.Thread(target=run, args=(n,), daemon=True,
+                                        name=f"brain-fetch-{n}") for n in names]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        else:
+            for n in names:
+                run(n)
+                if n in errors:
+                    break
+        for n in names:
+            if n in errors:
+                raise errors[n]
+        return out, [x for n in names for x in notes[n]]
 
     def cancel(self, brain_sim_id: str) -> str:
         """Cancel a simulation on BRAIN (``DELETE /simulations/<id>``): "cancelled", or "gone"

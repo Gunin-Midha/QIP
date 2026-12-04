@@ -298,3 +298,17 @@ def test_dead_datasets_and_their_designs(candidate):
     assert done and lines == ["model307 dead"]
     assert arm_designer.dead_datasets(rows, "EUR", 1, 1.58,
                                       arm_designer.DesignerConfig()) == {}   # off by default
+
+
+def test_power_pool_bars_come_from_the_decision_not_brains_regular_limits():
+    """Run rs20261203074413: a Power Pool alpha (Sharpe gate 1.0, no fitness gate) was
+    measured against BRAIN's regular LOW_SHARPE 1.58, so its repairs looked far."""
+    result = ResultRecord(candidate_id="x", status="complete", sharpe=1.03, fitness=0.38,
+                          check_values={"LOW_SHARPE": {"value": 1.03, "limit": 1.58},
+                                        "LOW_FITNESS": {"value": 0.38, "limit": 1.0}})
+    pp = DecisionRecord(candidate_id="x", decision="repair", failure_class="japan",
+                        gate_results=[GateResult("sharpe", True, 1.03, 1.0, "> 1.0")])
+    assert feasibility.sharpe_bar(pp, result) == 1.0
+    assert feasibility.fitness_bar(pp, result) is None
+    assert feasibility.sharpe_bar(None, result) == 1.58
+    assert feasibility.fitness_bar(None, result) == 1.0

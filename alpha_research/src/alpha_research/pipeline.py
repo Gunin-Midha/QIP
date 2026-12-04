@@ -42,7 +42,7 @@ from .pool import Pool
 from .repair import Playbook
 from .research_loop import ResearchLoop, experiment_id
 from .evaluator import FLIP_DOES_NOT_MIRROR
-from .schemas import (SHORT_RESTRICTED_REGIONS, CandidateRecord, DecisionRecord, GateResult,
+from .schemas import (POWER_POOL, SHORT_RESTRICTED_REGIONS, CandidateRecord, DecisionRecord, GateResult,
                       ResultRecord, SchemaError)
 from .simulator import Simulator
 
@@ -231,7 +231,9 @@ class Pipeline:
 
     def process_many(self, candidates: list[CandidateRecord], *,
                      on_outcome: Callable[[CandidateRecord, Outcome], None] | None = None,
-                     more: Callable[[int], list[CandidateRecord]] | None = None
+                     more: Callable[[int], list[CandidateRecord]] | None = None,
+                     detach: Callable[[CandidateRecord], bool] | None = None,
+                     on_detach: Callable[[list[CandidateRecord]], None] | None = None
                      ) -> list[Outcome]:
         """Outcomes in the order of ``candidates``. Duplicates (of memory or of an earlier
         candidate in the list) are skipped; the rest are simulated together. Without
@@ -295,7 +297,9 @@ class Pipeline:
             on_ready=self._on_ready if (live or watched) else None,
             on_result=decide if streaming else None,
             more=extra if streaming and more is not None else None,
-            status_every=self._status_every() if watched else None)
+            status_every=self._status_every() if watched else None,
+            # detaching needs streaming: a detached alpha has no result to decide here
+            detach=detach if streaming else None, on_detach=on_detach if streaming else None)
         if live:
             self._close_line()
         if not streaming:
@@ -369,7 +373,7 @@ class Pipeline:
         # only when the flip would make it a near miss on every class (else the same reject
         # would be appended again at every run start)
         failed = [g for g in d.gate_results if g.passed is False]
-        shares = self.config.for_settings(c.region, c.delay).repair.near_miss_share
+        shares = self.config.for_candidate(c).repair.near_miss_share
         return all(evaluator.near_miss(failed, cls, shares, r,
                                        flipped=None if cls == "sharpe" else True)[0]
                    for cls in {evaluator.check_class(g.name) for g in failed})
@@ -395,14 +399,30 @@ class Pipeline:
         (``awaiting_brain``), and decide them again. A new result and decision are stored
         only when BRAIN's unfinished checks changed (memory is append-only). Simulates
         nothing. Returns (outcomes, ids still waiting on BRAIN)."""
-        outs, still = [], []
+        rows = self.recheck_targets(only)
+        raws = self.simulator.poll_many([r.brain_sim_id for _, _, r in rows])
+        return self.recheck_settle(rows, raws)
+
+    def recheck_targets(self, only: set[str] | None = None) -> list[tuple]:
+        """(candidate, decision, result) of the alphas ``recheck_pending`` would fetch."""
+        out = []
         for row in self.memory.candidate_outcomes():
             c, d, r = row["candidate"], row["decision"], row["result"]
             if (only is not None and c.candidate_id not in only) or not awaiting_brain(d, r):
                 continue
+            self.simulator.describe(c, r.brain_sim_id)
+            out.append((c, d, r))
+        return out
+
+    def recheck_settle(self, rows: list[tuple], raws: dict) -> tuple[list[Outcome], list[str]]:
+        """Decide rechecked alphas from their polled replies ({sim id: raw or error},
+        ``Simulator.poll_many``, which may have run on another thread). Main thread."""
+        outs, still = [], []
+        for c, d, r in rows:
             before = unfinished_checks(r)
-            new = self.simulator.recover(
-                c, r.brain_sim_id, keep=lambda res: res.status == "complete"
+            new = self.simulator.settle_recovered(
+                c, r.brain_sim_id, raws.get(r.brain_sim_id, TimeoutError("not polled")),
+                keep=lambda res, before=before: res.status == "complete"
                 and unfinished_checks(res) != before,
                 note=f"rechecked: BRAIN checks fetched again ({', '.join(sorted(before))} "
                      f"had no verdict before)")
@@ -448,7 +468,7 @@ class Pipeline:
     def _base_decision(self, candidate: CandidateRecord, result: ResultRecord):
         """Gates, risk and ``evaluator.decide`` under the current config, nothing stored
         (overfitting, diversity and the pool come after, in ``_evaluate``)."""
-        config = self.config.for_settings(candidate.region, candidate.delay)
+        config = self.config.for_candidate(candidate)
         gates = evaluator.run_gates(result, config)
         if result.status == "complete":
             veto, risk_checks, risk_reasons = risk.assess(result, config, gates)
@@ -464,7 +484,7 @@ class Pipeline:
                                 flip_cost=config.repair.cost_of_flip(candidate.region))
 
     def _evaluate(self, candidate: CandidateRecord, result: ResultRecord) -> Outcome:
-        config = self.config.for_settings(candidate.region, candidate.delay)
+        config = self.config.for_candidate(candidate)
         brain_only = config.gates.brain_checks_only   # a pass is BRAIN's checks alone
         decision = self._base_decision(candidate, result)
 
@@ -477,7 +497,16 @@ class Pipeline:
             decision = self._informational(decision, checked) if brain_only else checked
 
         submission = self.config.gates.submission_checks
-        tag = power_pool.candidate_reason(result, decision, submission)
+        if candidate.track == POWER_POOL:
+            # judged by the Power Pool rules already; say whether the regular rules pass too
+            # ([Power Pool + Regular] in BRAIN's doc) instead of the recorded-only tag
+            tag = None
+            if decision.decision == "accept":
+                regular = self._base_decision(dataclasses.replace(candidate, track=None), result)
+                decision = dataclasses.replace(decision, reasons=decision.reasons + [
+                    power_pool.accept_reason(regular.decision == "accept")])
+        else:
+            tag = power_pool.candidate_reason(result, decision, submission)
         if tag is not None:   # recorded only: the decision itself is unchanged
             decision = dataclasses.replace(decision, reasons=decision.reasons + [tag])
         self.memory.put_decision(decision)
@@ -497,6 +526,10 @@ class Pipeline:
                                      decision.failure_class, result, decision))
         if tag is not None and self.out is not None:
             print("  " + power_pool.describe(candidate, result, submission), file=self.out,
+                  flush=True)
+        if (candidate.track == POWER_POOL and decision.decision == "accept"
+                and self.out is not None):
+            print("  " + power_pool.accept_line(candidate, result, decision), file=self.out,
                   flush=True)
         return outcome
 

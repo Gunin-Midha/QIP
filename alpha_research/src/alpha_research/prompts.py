@@ -27,11 +27,12 @@ PROMPT_VERSIONS = {
     "prefilter": "prefilter-v3",
     "critic": "critic-v7",
     "judge": "judge-v4",
-    "repair": "repair-v13",
-    "strategy": "strategy-v7",
+    "repair": "repair-v16",
+    "strategy": "strategy-v8",
     "lessons": "lessons-v3",
     "blend_plan": "blend-v2",
     "blend_review": "blend-review-v1",
+    "blend_check": "blend-check-v1",
 }
 
 DATA_RULE = (
@@ -75,10 +76,20 @@ def bar_text(limits: dict[str, float]) -> str:
 
 
 def brain_context(config: Config | None, regions: list[str] | None = None,
-                  seen_limits: dict | None = None) -> str:
+                  seen_limits: dict | None = None, power_pool=None) -> str:
     """How BRAIN judges an alpha, with the thresholds from config/thresholds.yaml, and for
     each region in ``regions`` its settings, any per-region limits, and BRAIN's own limits
-    seen on our results there (``seen_limits``: ``strategy.brain_limits``)."""
+    seen on our results there (``seen_limits``: ``strategy.brain_limits``).
+
+    ``power_pool``: the Power Pool shape (``FastExprSpec.power_pool``) in a Power Pool theme
+    run: the pass thresholds are then the Power Pool ones (``config`` is already
+    ``Config.for_track("power_pool")``), BRAIN's regular-alpha limits it relaxes are left
+    out of the seen limits, and the Power Pool rules follow, so every agent's model judges
+    by the bar the alphas really face (owner 2026-12-02)."""
+    if power_pool is not None and config is not None:
+        relaxed = set(config.gates.brain_checks_ignored)
+        seen_limits = {k: {c: v for c, v in lim.items() if c not in relaxed}
+                       for k, lim in (seen_limits or {}).items()}
     g = config.gates if config is not None else None
     d = config.diversity if config is not None else None
     lines = [
@@ -117,12 +128,58 @@ def brain_context(config: Config | None, regions: list[str] | None = None,
         f"- Self-correlation at most {_fmt(g.self_correlation_max if g else None)}; "
         f"correlation with any pool alpha at most {_fmt(d.max_pool_correlation if d else None)}",
     ]
-    if g is not None and g.limits_from_brain:
+    if power_pool is not None:
+        # the regular Sharpe/fitness lines above are replaced by the Power Pool rules
+        lines = lines[:lines.index("Our pass thresholds for this run:")]
+        lines += power_pool_rules(config, power_pool)
+    elif g is not None and g.limits_from_brain:
         lines.append("- Where BRAIN reports its own limit for an alpha's check, that limit "
                      "is used instead.")
     for region in regions or []:
         lines.append(_region_line(config, region, seen_limits or {}))
     return "\n".join(lines)
+
+
+def power_pool_rules(config: Config | None, shape) -> list[str]:
+    """The Power Pool part of the context: our bar (Config.for_track) and BRAIN's rules
+    from its "Power Pool Alphas" doc, with the shape from config/fastexpr.yaml."""
+    g = config.gates if config is not None else None
+    omitted = set(g.omit_gates) if g is not None else set()
+    relaxed = sorted(g.brain_checks_ignored) if g is not None else []
+    lines = [
+        "This run makes only Power Pool alphas (BRAIN's Power Pool: simple, economically "
+        "clear signals that are unlike the alphas already in production and in the Power "
+        "Pool). Our pass thresholds for them:",
+        f"- Sharpe at least {_fmt(g.sharpe_min if g else None)}"
+        + ("; no fitness bar" if "fitness" in omitted else
+           f"; fitness at least {_fmt(g.fitness_min if g else None)}"),
+        f"- Turnover between {_fmt(g.turnover_min if g else None, True)} and "
+        f"{_fmt(g.turnover_max if g else None, True)}",
+    ]
+    if relaxed:
+        lines.append("- BRAIN's regular-alpha checks " + ", ".join(relaxed) + " do not apply.")
+    lines += [
+        "- Still gates: BRAIN's turnover, sub-universe and robust-universe tests, regional "
+        "robustness checks (e.g. Japan in ASI), weight concentration, self-correlation, "
+        "production correlation, and Power Pool correlation (with the alphas already in the "
+        "Power Pool, below BRAIN's limit). BRAIN reports the limit with each check.",
+    ]
+    if shape is not None:
+        lines.append(
+            f"- Shape: at most {shape.max_operators} operators (every call and arithmetic "
+            f"operator, repeats counted; {', '.join(sorted(shape.exempt_operators))} not "
+            f"counted) and at most {shape.max_data_fields} distinct data fields (grouping "
+            f"fields {', '.join(sorted(shape.grouping_fields))} not counted). An alpha or "
+            "revision over the shape is not simulated.")
+    lines += [
+        "- One economic idea per alpha. Blends of two finished signals are not wanted: they "
+        "break the shape, and a blend with an alpha already in the Power Pool failed "
+        "production correlation in our probes.",
+        "- The hypothesis is the submission description: \"Idea: ... Rationale for data "
+        "used: ... Rationale for operators used: ...\" (100+ characters); keep that form in "
+        "anything you rewrite.",
+    ]
+    return lines
 
 
 def _region_line(config: Config | None, region: str, seen: dict | None = None) -> str:
@@ -319,10 +376,12 @@ LEVER_INSTRUCTIONS = {
         "related, less crowded field, or neutralizing the factor that drove the fade."),
     "differentiate_from_production": (
         "The alpha is too correlated with BRAIN's production alphas (PROD_CORRELATION), which "
-        "we cannot see; widely known constructions are the usual cause. Keep the idea but "
-        "express it in a less common way: a different but related input field, a group-"
-        "relative version (group_rank, group_zscore within a finer group), conditioning on "
-        "a second variable, or a different horizon."),
+        "we cannot see; widely known constructions are the usual cause. Reshaping the same "
+        "signal (finer group, horizon, neutralization) or removing a factor from it "
+        "(vector_neut or a regression residual against momentum, reversal, size or volume) "
+        "did not lower it on BRAIN: 0.93, 0.82 and 0.80 moved by 0.01 or less. Change the "
+        "information instead: swap the input for a related, less used field that carries the "
+        "same idea, or add a second input from another dataset that carries its own reason."),
     "blend_other_dataset": (
         "Blend in new information from another dataset. Against production correlation, "
         "reshaping the same signal (peer group, tilt, horizon, neutralization) does not lower "
@@ -407,6 +466,10 @@ CLASS_MEANING = {
     "investability": ("too little Sharpe once BRAIN's trading limits apply (investability-"
                       "constrained Sharpe below its share of the alpha's own Sharpe): the "
                       "alpha trades too fast for the names it holds; slow it down"),
+    "japan": ("too little Sharpe on the region's Japanese stocks (ASI): the signal works "
+              "elsewhere in Asia but not in Japan; drop or replace the part that fails "
+              "there, or use a smaller, more liquid universe; tilts toward liquid names "
+              "and breadth blends lowered it"),
     "concentration": "too much weight in a few stocks",
     "drawdown": "drawdown too deep",
 }
@@ -416,7 +479,9 @@ def repair_user(c, lever, decision, metrics: dict, pool: list[str] | None, opera
                 failing: list[str] | None = None, examples: list[dict] | None = None,
                 partners: list[str] | None = None, lessons: list[str] | None = None,
                 tried_partners: list[str] | None = None, parts: list[str] | None = None,
-                recipes: list[str] | None = None) -> str:
+                recipes: list[str] | None = None, power_pool=None) -> str:
+    """``power_pool``: the Power Pool shape rules (``FastExprSpec.power_pool``) when the
+    alpha is a Power Pool alpha (repair-v15)."""
     instructions = LEVER_INSTRUCTIONS.get(lever.name, GENERIC_LEVER)
     parts_alone = parts
     meaning = CLASS_MEANING.get(decision.failure_class)
@@ -449,6 +514,14 @@ def repair_user(c, lever, decision, metrics: dict, pool: list[str] | None, opera
     if recipes:
         parts += ["<recipes> (accepted blends: market, partner, what they fixed, BRAIN's "
                   "numbers)", *recipes, "</recipes>"]
+    if power_pool is not None:
+        parts.append(
+            f"This is a Power Pool alpha: the fixed expression must keep at most "
+            f"{power_pool.max_operators} operators (every call and arithmetic operator, repeats "
+            f"counted; {', '.join(sorted(power_pool.exempt_operators))} not counted) and at "
+            f"most {power_pool.max_data_fields} distinct data fields (grouping fields "
+            f"{', '.join(sorted(power_pool.grouping_fields))} not counted). Prefer settings "
+            "(decay, neutralization, truncation) or replacing a part over adding one.")
     parts.append(f"Operators you may use: {', '.join(sorted(operators))}")
     parts.append(f"Neutralizations allowed in {c.region}: {', '.join(neutralizations_for(c.region))}")
     return "\n".join(parts)
@@ -594,6 +667,33 @@ def blend_review_system(context: str) -> str:
 
 {JSON_RULE}
 {{"reviews": [{{"index": 0, "keep": true, "reason": "one line"}}]}}"""
+
+
+def blend_check_system(context: str, min_chars: int = 40) -> str:
+    return f"""You review blend repairs of a WorldQuant BRAIN alpha before they are simulated. Each blend adds a partner signal from other data to the alpha, chosen by a rule or by another model because it showed signal, not because it fits the alpha's idea. Blending two signals that each happened to work, with no economic reason for either or for the pair, is curve fitting, and we do not simulate it. Keep a blend only if all four hold:
+1. The alpha has its own economic reason: a behaviour or risk it captures (from its hypothesis and expression). A bare model output, label or field with no stated reason does not count.
+2. The partner has its own economic reason, readable from its fields' descriptions and its direction (higher value = expected to outperform).
+3. The partner is a different idea from the alpha, not another version of the same signal.
+4. Together they are complementary for a reason you can state: the partner confirms, times or conditions the alpha's mechanism, or covers where it is weak (other stocks, other periods) for an economic reason.
+Be strict with stories that would fit any two signals ("both predict returns", "diversification"). For each kept blend write the mechanism in "mechanism" (at least {min_chars} characters): what each part captures and why together they predict returns; for a dropped one say why in "reason".
+
+{context}
+
+{DATA_RULE}
+
+{JSON_RULE}
+{{"reviews": [{{"index": 0, "keep": true, "mechanism": "two to four sentences", "reason": "one line"}}]}}"""
+
+
+def blend_check_user(c, rows) -> str:
+    out = []
+    for i, r in enumerate(rows):
+        w = "?" if r.get("weight") is None else f"{r['weight']:g}"
+        fields = "\n".join(f"    - {x}" for x in r.get("fields") or []) or "    - (no field descriptions)"
+        out.append(f"[{i}] {r['lever']}, partner weight {w}\n  partner: {r.get('partner')}\n"
+                   f"  partner fields:\n{fields}")
+    return (_candidate_block(c) + "\n\n<records>\nBlends to review:\n" + "\n".join(out)
+            + "\n</records>")
 
 
 def blend_review_user(c, variants) -> str:

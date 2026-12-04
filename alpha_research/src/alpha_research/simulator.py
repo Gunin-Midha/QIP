@@ -17,15 +17,17 @@ never wait in real time.
 from __future__ import annotations
 
 import logging
+import queue
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import date
 from typing import Callable
 
-from . import metric_validator
-from .brain_client import BrainClient, SubmissionRejected
+from . import metric_validator, power_pool
+from .brain_client import BrainClient, BrainLoginRequired, SubmissionRejected
 from .config import Config
 from .memory import MemoryStore
 from .schemas import (
@@ -264,6 +266,8 @@ class _Job:
     started: float | None = None
     retried_from: str | None = None  # first simulation id, once BRAIN's error was retried
     progress: float | None = None    # BRAIN's progress while running (its poll reply)
+    polled: bool = False             # polled at least once since it went on BRAIN
+    fetching: bool = False           # BRAIN finished it; its results are being fetched
 
 
 class Simulator:
@@ -287,7 +291,9 @@ class Simulator:
                  on_ready: Callable[[str], None] | None = None,
                  on_result: Callable[[CandidateRecord, ResultRecord], None] | None = None,
                  more: Callable[[int], list[CandidateRecord]] | None = None,
-                 status_every: float | None = None
+                 status_every: float | None = None,
+                 detach: Callable[[CandidateRecord], bool] | None = None,
+                 on_detach: Callable[[list[CandidateRecord]], None] | None = None
                  ) -> list[ResultRecord]:
         """Results in the order of ``candidates``, each persisted as it finishes. At most
         ``max_concurrent`` (default ``simulator.max_concurrent``) run on BRAIN at a time; a
@@ -303,7 +309,12 @@ class Simulator:
         is in (invalid ones at once), so a caller can decide it without waiting for the
         batch. ``more(free slots)`` is asked after each result for alphas to add to the
         running batch (a freed slot is used at once); their results come through
-        ``on_result`` and are appended to the returned list."""
+        ``on_result`` and are appended to the returned list. ``detach(candidate)``: when
+        every alpha still in the batch is one the caller need not wait for (field scans),
+        the batch ends and ``on_detach(those candidates)`` hands them back: the submitted
+        ones keep running on BRAIN and resume, without a new submission, when passed to a
+        later batch (their pending simulation id is in memory); their results are None
+        here."""
         limit = max(1, max_concurrent or self.config.simulator.max_concurrent)
         results: list[ResultRecord | None] = [None] * len(candidates)
         waiting: deque[_Job] = deque()
@@ -335,14 +346,17 @@ class Simulator:
             else self.config.simulator.progress_every_seconds
         last_status = self.clock()
         hooked = on_ready is not None and hasattr(self.client, "on_ready")
-        if hooked:
-            def ready(sim_id: str) -> None:
-                job = next((j for j in active if j.sim_id == sim_id), None)
-                on_ready(job.candidate.candidate_id if job else sim_id)
-            self.client.on_ready = ready
+        concurrent = bool(getattr(self.client, "concurrent_polls", False))
+
+        def announce(sim_id: str) -> None:
+            job = next((j for j in active if j.sim_id == sim_id), None)
+            on_ready(job.candidate.candidate_id if job else sim_id)
+
+        if hooked and not concurrent:
+            self.client.on_ready = announce
         def topup() -> int:
             """Alphas ``more`` adds to the batch; returns how many were queued."""
-            free = limit - len(active) - len(waiting)
+            free = limit - self._on_brain(active, limit) - len(waiting)
             if more is None or free <= 0:
                 return 0
             added = 0
@@ -352,8 +366,13 @@ class Simulator:
             return added
 
         try:
+            if concurrent:
+                return self._loop_concurrent(
+                    waiting, active, results, limit, total, on_done, on_status, every,
+                    last_status, on_result, topup, detach, on_detach,
+                    announce if hooked else None)
             return self._loop(waiting, active, results, limit, total, on_done, on_status, every,
-                              last_status, on_result, topup)
+                              last_status, on_result, topup, detach, on_detach)
         except KeyboardInterrupt:
             # Ctrl-C: BRAIN keeps running what we stop waiting for (2026-11-24: simulations
             # left by stopped runs sat at 90% for days), so cancel them before stopping. A
@@ -367,11 +386,12 @@ class Simulator:
                     self.cancel(j.candidate, j.sim_id, "run stopped by hand (Ctrl-C)")
             raise
         finally:
-            if hooked:
+            if hooked or (concurrent and hasattr(self.client, "on_ready")):
                 self.client.on_ready = None
 
     def _loop(self, waiting, active, results, limit, total, on_done, on_status, every,
-              last_status, on_result=None, topup=None) -> list[ResultRecord]:
+              last_status, on_result=None, topup=None, detach=None,
+              on_detach=None) -> list[ResultRecord]:
         finished = 0
 
         def done(job: _Job, result: ResultRecord) -> None:
@@ -421,6 +441,13 @@ class Simulator:
                     waiting.appendleft(job)
                 else:
                     done(job, result)
+            left = list(active) + list(waiting)
+            if detach is not None and left and all(detach(j.candidate) for j in left):
+                # only alphas the caller need not wait for are left (each polled once more
+                # just above): hand them back and end the batch; they keep running on BRAIN
+                if on_detach is not None:
+                    on_detach([j.candidate for j in left])
+                break
             if on_status is not None and every and active \
                     and self.clock() - last_status >= every:
                 last_status = self.clock()
@@ -430,6 +457,149 @@ class Simulator:
             if active and waits:
                 self.sleep(min(waits))
         return results  # type: ignore[return-value]
+
+    # longest the concurrent loop blocks waiting for a poll before it looks at the login,
+    # new slots and status lines again (real seconds)
+    CONCURRENT_TICK_SECONDS = 5.0
+
+    def _loop_concurrent(self, waiting, active, results, limit, total, on_done, on_status,
+                         every, last_status, on_result=None, topup=None, detach=None,
+                         on_detach=None, announce=None) -> list[ResultRecord]:
+        """``_loop`` with each alpha's poll on its own thread (a client with
+        ``concurrent_polls``): when BRAIN finishes an alpha, fetching its results and checks
+        can take minutes, and the other alphas are polled, decided and replaced meanwhile.
+        Each alpha is polled again when its own wait is over. An alpha BRAIN has finished
+        (the client's ``on_ready``) no longer holds a slot while its results are fetched, so
+        the next alpha goes to BRAIN at once (``_on_brain``: at most ``limit`` fetching alphas
+        are let off). Memory, results and every callback stay on this thread; only
+        ``_poll_once`` (client calls) runs on the workers. Same results, notes and callbacks
+        as ``_loop``; only the order in which alphas finish can differ."""
+        finished = 0
+        replies: queue.Queue = queue.Queue()
+        inflight: set[int] = set()       # id(job) of alphas being polled now
+        due: dict[int, float] = {}       # id(job) -> clock time of its next poll
+
+        def done(job: _Job, result: ResultRecord) -> None:
+            nonlocal finished, total
+            results[job.index] = self._done(job, result)
+            finished += 1
+            if on_done is not None:
+                on_done(results[job.index], finished, total)
+            if on_result is not None:
+                on_result(job.candidate, results[job.index])
+            if topup is not None:
+                total += topup()
+
+        def poll(job: _Job) -> None:
+            def work():
+                try:
+                    replies.put((job, self._poll_once(job)))
+                except BaseException as exc:   # raised again on this (the main) thread
+                    replies.put((job, exc))
+            inflight.add(id(job))
+            threading.Thread(target=work, daemon=True,
+                             name=f"brain-poll-{job.candidate.candidate_id}").start()
+
+        if hasattr(self.client, "on_ready"):
+            # called on a worker before the fetch: wakes this thread to free the slot
+            self.client.on_ready = lambda sim_id: replies.put((None, sim_id))
+
+        def handle(job: _Job | None, reply) -> None:
+            nonlocal total
+            if job is None:          # BRAIN finished ``reply`` (a sim id): free its slot
+                ready = next((j for j in active if j.sim_id == reply), None)
+                if ready is not None and not ready.fetching:
+                    ready.fetching = True
+                    if announce is not None:
+                        announce(reply)
+                    submit_waiting()
+                    if topup is not None:
+                        total += topup()
+                    submit_waiting()
+                return
+            inflight.discard(id(job))
+            if isinstance(reply, BaseException):
+                raise reply
+            result, retryable, wait = reply
+            job.polled = True
+            if result is None:
+                due[id(job)] = self.clock() + wait
+                return
+            active.remove(job)
+            due.pop(id(job), None)
+            if retryable and job.retried_from is None:
+                log.info("BRAIN error on %s for %s, submitting once more", job.sim_id,
+                         job.candidate.candidate_id)
+                job.retried_from, job.sim_id, job.polled = job.sim_id, None, False
+                job.fetching = False
+                waiting.appendleft(job)
+            else:
+                done(job, result)
+
+        def submit_waiting() -> None:
+            while waiting and self._on_brain(active, limit) < limit:
+                job = waiting.popleft()
+                if job.sim_id is None:
+                    sim_id = self._submit(job.candidate)
+                    if isinstance(sim_id, ResultRecord):
+                        done(job, sim_id)
+                        continue
+                    job.sim_id = sim_id
+                    if job.retried_from is None:
+                        self.memory.put_pending(job.candidate.candidate_id, sim_id)
+                job.started = self.clock()
+                active.append(job)
+                due[id(job)] = job.started
+
+        guard = getattr(self.client, "check_login", None)
+        while waiting or active:
+            if guard is not None:
+                guard()
+            submit_waiting()
+            now = self.clock()
+            for job in list(active):
+                if id(job) not in inflight and due.get(id(job), now) <= now:
+                    poll(job)
+            # wait for a reply, or until the next poll is due
+            later = [due[id(j)] for j in active if id(j) not in inflight and id(j) in due]
+            gap = max(0.0, min(later) - now) if later else None
+            if inflight:
+                timeout = self.CONCURRENT_TICK_SECONDS if gap is None \
+                    else min(gap, self.CONCURRENT_TICK_SECONDS)
+                got = []
+                try:
+                    got.append(replies.get(timeout=timeout))
+                    while True:
+                        got.append(replies.get_nowait())
+                except queue.Empty:
+                    pass
+                # BRAIN-finished signals first: "done on BRAIN, fetching" before a decision
+                got.sort(key=lambda item: item[0] is not None)
+                for job, reply in got:
+                    handle(job, reply)
+            elif gap is not None and gap > 0:
+                self.sleep(gap)
+            left = list(active) + list(waiting)
+            if detach is not None and left and not inflight \
+                    and all(j.polled or j.sim_id is None for j in left) \
+                    and all(detach(j.candidate) for j in left):
+                if on_detach is not None:
+                    on_detach([j.candidate for j in left])
+                break
+            if on_status is not None and every and active \
+                    and self.clock() - last_status >= every:
+                last_status = self.clock()
+                on_status({"running": [(j.candidate.candidate_id, self.clock() - j.started,
+                                        j.progress) for j in active],
+                           "waiting": len(waiting), "finished": finished, "total": total})
+        return results  # type: ignore[return-value]
+
+    @staticmethod
+    def _on_brain(active: list, limit: int) -> int:
+        """Slots taken: alphas on BRAIN, not those BRAIN finished whose results are being
+        fetched (at most ``limit`` of those are let off, so fetches cannot pile up)."""
+        fetching = sum(1 for j in active if j.fetching)
+        return len(active) - min(fetching, limit)
 
     def _done(self, job: _Job, result: ResultRecord) -> ResultRecord:
         if job.retried_from is None and job.sim_id is None:
@@ -449,11 +619,55 @@ class Simulator:
         stuck simulation is cancelled). ``keep(result)`` False: nothing is stored
         and None is returned (a recheck whose checks BRAIN has not finished yet); ``note``
         replaces the first note."""
-        self.last_recover = None
+        self.describe(candidate, sim_id)
+        return self.settle_recovered(candidate, sim_id, self.poll_raw(sim_id), keep=keep,
+                                     note=note)
+
+    def describe(self, candidate: CandidateRecord, sim_id: str | None) -> None:
+        """Hand the client the alpha's description for ``sim_id`` (a client without
+        ``describe``, e.g. the fixture client, ignores it)."""
+        fn = getattr(self.client, "describe", None)
+        if fn is not None and sim_id:
+            fn(sim_id, power_pool.brain_description(candidate))
+
+    def poll_raw(self, sim_id: str):
+        """One poll of a submission (with the usual retries): BRAIN's raw reply, or the
+        transient error that remained. Safe on a worker thread (no memory access)."""
         try:
-            raw = self._with_retry(lambda: self.client.poll(sim_id))
+            return self._with_retry(lambda: self.client.poll(sim_id))
         except TRANSIENT_ERRORS as exc:
-            self.last_recover = f"BRAIN did not answer the poll ({exc})"
+            return exc
+
+    def poll_many(self, sim_ids: list[str]) -> dict:
+        """``poll_raw`` for each id: at the same time on threads when the client polls
+        concurrently (each poll of a finished alpha can wait a minute or two for BRAIN's
+        checks), else one after another. {sim id: raw reply or error}."""
+        if not getattr(self.client, "concurrent_polls", False) or len(sim_ids) < 2:
+            return {sid: self.poll_raw(sid) for sid in sim_ids}
+        out: dict = {}
+
+        def work(sid):
+            try:
+                out[sid] = self.poll_raw(sid)
+            except BaseException as exc:   # handed back like a transient error
+                out[sid] = exc
+        threads = [threading.Thread(target=work, args=(sid,), daemon=True,
+                                    name=f"brain-recheck-{sid}") for sid in sim_ids]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return out
+
+    def settle_recovered(self, candidate: CandidateRecord, sim_id: str, raw, *,
+                         keep: Callable[[ResultRecord], bool] | None = None,
+                         note: str | None = None) -> ResultRecord | None:
+        """The rest of ``recover`` for a reply from ``poll_raw`` (main thread: stores)."""
+        self.last_recover = None
+        if isinstance(raw, BrainLoginRequired):
+            raise raw
+        if isinstance(raw, BaseException):
+            self.last_recover = f"BRAIN did not answer the poll ({raw})"
             return None
         if raw.get("status") not in ("complete", "failed"):
             prog = raw.get("progress")
@@ -545,6 +759,8 @@ class Simulator:
         own errors; a simulation running past ``max_poll_seconds`` becomes a timeout."""
         cfg = self.config.simulator
         cid, sim_id = job.candidate.candidate_id, job.sim_id
+        if sim_id not in getattr(self.client, "descriptions", {sim_id: None}):
+            self.describe(job.candidate, sim_id)   # resumed submissions
         try:
             raw = self._with_retry(lambda: self.client.poll(sim_id))
         except TRANSIENT_ERRORS as exc:

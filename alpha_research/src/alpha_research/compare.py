@@ -104,3 +104,28 @@ def critic_comparison(reviews: list[dict], outcomes: list[dict]) -> dict:
 def model_comparison(outcomes: list[dict], reviews: list[dict]) -> dict:
     return {"generators": generator_comparison(outcomes, reviews),
             "critics": critic_comparison(reviews, outcomes)}
+
+
+def generator_strength(outcomes: list[dict], *, strong_sharpe: float = 1.25,
+                       min_alphas: int = 20) -> list[tuple[str, float, int]]:
+    """Generator models ranked by how often their fresh alphas (Generator output or its
+    Critic revision, completed on BRAIN) reached best |Sharpe| (raw or risk-neutralized)
+    >= ``strong_sharpe``: [(model, share, fresh alphas)], best first; models with fewer than
+    ``min_alphas`` fresh alphas are left out (too little evidence)."""
+    stats: dict = defaultdict(lambda: [0, 0])
+    for row in outcomes:
+        c, r = row["candidate"], row.get("result")
+        if c.lever not in (None, "", "critic_revision") or not c.model \
+                or r is None or r.status != "complete":
+            continue
+        vals = [abs(r.sharpe)] if isinstance(r.sharpe, (int, float)) else []
+        rn = ((getattr(r, "alt_stats", None) or {}).get("risk_neutralized") or {}).get("sharpe")
+        if isinstance(rn, (int, float)):
+            vals.append(abs(rn))
+        if not vals:
+            continue
+        s = stats[c.model]
+        s[0] += 1
+        s[1] += max(vals) >= strong_sharpe
+    rows = [(m, round(k / n, 4), n) for m, (n, k) in stats.items() if n >= min_alphas]
+    return sorted(rows, key=lambda t: (-t[1], t[0]))

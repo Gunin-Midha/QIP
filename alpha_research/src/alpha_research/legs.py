@@ -45,6 +45,8 @@ RECIPE_LEVER = "recipe_blend"
 DROP_LEVER = "drop_weak_legs"
 BLEND_LEVERS = ("blend_other_dataset", "blend_plan", RECIPE_LEVER, "breadth_blend")
 WRAPPERS = ("rank", "group_rank")
+# wrappers a part test looks through to the sum inside (each part keeps the wrappers)
+PEEL = WRAPPERS + ("zscore", "ts_decay_linear", "ts_mean", "scale")
 
 
 def _names(node, out: set) -> set:
@@ -153,14 +155,17 @@ def _parts(final, env: dict, spec) -> tuple[list[tuple[int, object]], list]:
     if len(core) != 1:
         return [], tilts
     node = _resolve(core[0], env)
-    wrap = None
-    if isinstance(node, Call) and node.name in WRAPPERS and node.args:
-        wrap, node = node, node.args[0]
+    wraps = []
+    # a chain of wrappers around a sum (rank, group_rank, and since 2026-12-01 zscore and
+    # smoothing: EUR base ts_decay_linear(zscore(vol_rank + fund_rank), 5) had no parts)
+    while isinstance(node, Call) and node.name in PEEL and node.args and len(wraps) < 4:
+        wraps.append(node)
+        node = _resolve(node.args[0], env)
     terms: list = []
     _terms(node, env, sign, terms)
-    if len(terms) < 2 and wrap is None:
+    if len(terms) < 2 and not wraps:
         return [], tilts
-    if wrap is not None:
+    for wrap in reversed(wraps):
         terms = [(s, Call(wrap.name, (t,) + wrap.args[1:], wrap.kwargs)) for s, t in terms]
     return terms, tilts
 
@@ -380,10 +385,13 @@ def blend_partner(expression: str, spec) -> tuple[str, float] | None:
 
 
 def part_weakness(rows: list[dict], *, sub_mode: bool, limit_share: float | None,
-                  whole_sharpe: float | None, config) -> tuple[list[int], str]:
+                  whole_sharpe: float | None, config,
+                  check: str | None = None) -> tuple[list[int], str]:
     """(indexes of weak parts, why) for ``drop_weak_legs`` (feasibility.FeasibilityConfig
     holds the shares). Sub-universe mode: a measured part whose sub-universe ratio is below
     ``weak_part_ratio_share`` x BRAIN's limit share (or whose Sharpe is not positive) is weak.
+    Check mode (``check``, a BRAIN check name): a measured part below that check's limit is
+    weak when another measured part passes it.
     Otherwise: when the best measured part alone reaches ``strong_part_share`` x the whole's
     Sharpe, a measured part below ``weak_part_sharpe_share`` x the best one is weak. At least
     one measured part must stay."""
@@ -392,6 +400,22 @@ def part_weakness(rows: list[dict], *, sub_mode: bool, limit_share: float | None
     if not measured:
         return [], "no part was measured alone"
     weak: list[int] = []
+    if check:
+        # a BRAIN check of one part of the region (ASI's LOW_ASI_JPN_SHARPE, 2026-12-03): a
+        # measured part below the check's limit is weak when another measured part passes it
+        # (EPS part Japan -0.08 and reversal part 1.02 in an alpha at 0.38)
+        vals = {}
+        for i, r in measured:
+            cv = (getattr(r, "check_values", None) or {}).get(check) or {}
+            v, lim = cv.get("value"), cv.get("limit")
+            if isinstance(v, (int, float)) and isinstance(lim, (int, float)) \
+                    and not isinstance(v, bool):
+                vals[i] = (v, lim)
+        if any(v >= lim for v, lim in vals.values()):
+            weak = [i for i, (v, lim) in vals.items() if v < lim]
+            if weak:
+                return weak, f"{check} below its limit alone, while another part passes it"
+        return [], f"no part passes {check} alone"
     if sub_mode:
         if not limit_share:
             return [], "no sub-universe limit share"

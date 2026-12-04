@@ -53,8 +53,9 @@ def test_size_tilt_multiplies_by_offset_plus_cap_rank(candidate):
 def test_playbook_orders_the_rescue_levers_first():
     pb = Playbook.load(PLAYBOOK)
     sub = [lv.name for lv in pb.entries["sub_universe"]]
-    # drop_weak_legs first (2026-11-27), then the size tilt (feasibility gates it)
-    assert sub[:2] == ["drop_weak_legs", "size_tilt"]
+    # drop_weak_legs first (2026-11-27), then the size tilt on a blend's base part only
+    # (2026-12-01; not applicable to non-blends), then the whole-alpha size tilt
+    assert sub[:3] == ["drop_weak_legs", "tilt_base_part", "size_tilt"]
     assert sub.index("liquidity_tilt") > sub.index("rank_transform")
     assert sub.index("change_universe") > sub.index("liquidity_tilt")
     assert pb.entries["prod_correlation"][0].name == "blend_other_dataset"

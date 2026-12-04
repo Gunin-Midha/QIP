@@ -61,6 +61,27 @@ gates:
     - POWER_POOL_DESCRIPTION_FORMAT
     - POWER_POOL_CORRELATION
 
+# Power Pool alphas (CandidateRecord.track "power_pool", made by theme runs: a research plan
+# with a power_pool block). BRAIN's "Power Pool Alphas" doc (pasted by the owner 2026-12-02):
+# Sharpe >= 1.0; <= 8 operators and <= 3 data fields (config/fastexpr.yaml power_pool,
+# checked before BRAIN); Power Pool correlation < 0.5 (BRAIN's check, which allows more
+# with Sharpe 10% above the most correlated alpha); turnover, sub-universe and robust
+# universe PASS; exempt from submission quotas. Production correlation stays a gate (owner
+# 2026-12-02: BRAIN refused LL8E3JL6 on PROD_CORRELATION). Every BRAIN check not relaxed here
+# stays a gate, Japan robustness (LOW_ASI_JPN_SHARPE) and concentration included.
+power_pool:
+  sharpe_min: 1.0
+  omit_gates: [fitness]          # no fitness bar for Power Pool alphas
+  relaxed_checks:                # regular-alpha checks that are not Power Pool gates
+    - LOW_SHARPE                 # replaced by sharpe_min
+    - LOW_FITNESS
+    - LOW_2Y_SHARPE
+    - IS_LADDER_SHARPE
+    - LOW_RETURNS
+    - REGULAR_SUBMISSION         # Power Pool alphas are exempt from the regular quota
+  alpha_checks:                  # submission checks that are alpha gates for Power Pool alphas
+    - POWER_POOL_CORRELATION
+
 # Per-region gate overrides, keyed REGION or REGION/D<delay> (the second wins); only the
 # five gate limits above may be set. Empty: BRAIN's own limits (limits_from_brain) already
 # differ per region and delay. Use this only for a limit BRAIN does not report, or to be
@@ -147,11 +168,12 @@ simulator:
   progress_every_seconds: null    # status line every N s while simulations run; null = only
                                   # a line as each one finishes (owner 2026-11-23: no
                                   # periodic status lines)
-  max_concurrent: 6               # simulations on BRAIN at once (owner 2026-11-14: 8 ran together
+  max_concurrent: 8               # simulations on BRAIN at once (owner 2026-11-14: 8 ran together
                                   # with no 429; 2026-11-24: 4, since BRAIN computed PROD_CORRELATION
                                   # for only the first 2-4 of a batch of 8 within minutes, the
                                   # rest took hours; owner 2026-11-28: 6, BRAIN allows 8 at once,
-                                  # for faster runs). OQ-3: over the account's limit BRAIN
+                                  # for faster runs; owner 2026-12-01: 8, with parallel fetching
+                                  # and slots freed when BRAIN finishes). OQ-3: over the account's limit BRAIN
                                   # answers 429 and the client waits for a slot
   cancel_stuck_after_hours: 6     # cancel a simulation still unfinished on BRAIN 6 h after its
                                   # submission (run start / `cli brain cancel`; 2026-11-24: 7

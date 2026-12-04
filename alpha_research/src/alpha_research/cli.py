@@ -5,7 +5,7 @@
     python -m alpha_research.cli bandit --candidates tests/fixtures/candidates/hand_written.json
     python -m alpha_research.cli generate --hypothesis "..." --settings my_settings.yaml \
         --out generated/batch1.json
-    python -m alpha_research.cli brain auth | options | capture | operators | datafields | datasets
+    python -m alpha_research.cli brain auth | options | capture | capture-multi | operators | datafields | datasets
     python -m alpha_research.cli research --plan config/research_plan.example.yaml \
         --config <thresholds with holdout> --max-simulations 20 --max-llm-calls 60
     python -m alpha_research.cli compare --data-dir data
@@ -38,7 +38,8 @@ import yaml
 from .brain_api import (EMAIL_ENV_VAR, SECRET_ENV_VAR, BrainApiError, RealBrainClient,
                         UrllibTransport, list_datafields, list_datasets, list_operators,
                         load_brain_config, make_session, prompt_credentials, quota_text,
-                        simulation_options, submission_diversity)
+                        simulation_options, simulation_payload, submission_diversity,
+                        capture_multi_simulation)
 from .brain_client import (FixtureBrainClient, FixtureNotFoundError, SimulationQuotaExhausted,
                            SubmissionRejected)
 from .compare import model_comparison
@@ -54,11 +55,11 @@ from .pipeline import Pipeline, awaiting_brain, load_candidate_file
 from .repair import Playbook
 from .lever_stats import LeverStats, repair_events
 from .repair_agent import RepairAgent
-from . import power_pool
+from . import fastexpr, power_pool
 from .pool import Pool
 from .quality import generation_quality, quality_lines
 from .lessons import LessonsOutcome, learn as learn_lessons, summary as lessons_summary
-from .research import (Budget, ResearchRun, load_agents_config, load_plan, load_seeds,
+from .research import (Budget, ResearchRun, load_agents_config, load_plan, load_seeds, load_theme,
                        write_report)
 from . import prompts as agent_prompts
 from .schemas import REGIONS, SchemaError
@@ -142,7 +143,9 @@ def _write_lessons(memory: MemoryStore, args, batch_id: str, llm=None) -> Lesson
             markets = _plan_catalogs(load_plan(cfg.catalog_plan))
         except ConfigError as exc:
             print(f"lessons: no datafield catalogs ({exc}); categories unknown", file=sys.stderr)
-    out = learn_lessons(memory.candidate_outcomes(), FastExprSpec.load(args.fastexpr),
+    # regular alphas only: Power Pool alphas are judged on another bar (owner 2026-12-02)
+    out = learn_lessons(power_pool.regular_outcomes(memory.candidate_outcomes()),
+                        FastExprSpec.load(args.fastexpr),
                         lambda region, delay: markets.get((region, delay), (None, {}))[1], cfg,
                         llm=llm, max_output=agents.max_output)
     if out.lessons:
@@ -235,22 +238,69 @@ def _candidate_by_ref(memory: MemoryStore, ref: str) -> str | None:
     return None
 
 
+def _power_pool_shape(args) -> int:
+    """Each candidate of a file against BRAIN's Power Pool shape limits
+    (config/fastexpr.yaml ``power_pool``): operators and data fields, and the description
+    length BRAIN asks for. Reads files only; nothing goes to BRAIN."""
+    spec = FastExprSpec.load(args.fastexpr)
+    if spec.power_pool is None:
+        print(f"{args.fastexpr} has no power_pool section", file=sys.stderr)
+        return EXIT_CONFIG
+    fields = None
+    if args.datafields:
+        fields = catalog(load_datafields(args.datafields), load_datafield_meta(args.datafields))
+    entries = load_candidate_file(args.shape)
+    bad = 0
+    for e in entries:
+        c = e.candidate
+        shape = fastexpr.power_pool_shape(c.expression, spec, datafields=fields)
+        text = " ".join((c.hypothesis or "").split())
+        problems = list(shape.problems) + power_pool.description_problems(c.hypothesis)
+        bad += bool(problems)
+        print(f"{c.candidate_id} | {c.region} {c.universe} D{c.delay} "
+              f"max_trade {c.max_trade or 'not set'} | {shape.operators} operators, "
+              f"{len(shape.data_fields)} data fields ({', '.join(shape.data_fields)}) | "
+              + ("ok" if not problems else "; ".join(problems)))
+    print(f"{len(entries) - bad} of {len(entries)} fit the Power Pool shape "
+          f"({spec.power_pool.max_operators} operators, "
+          f"{spec.power_pool.max_data_fields} data fields)")
+    return EXIT_OK if not bad else EXIT_SCHEMA
+
+
 def _power_pool(args) -> int:
     """Power Pool candidates in memory (power_pool.py), recomputed from every stored
     result, with a description to submit them by hand. Recorded only."""
+    if args.shape:
+        return _power_pool_shape(args)
     config = load_config(args.config)
     submission = config.gates.submission_checks
     memory = MemoryStore(args.data_dir)
     try:
-        rows = [r for r in memory.candidate_outcomes()
-                if power_pool.candidate_reason(r["result"], r["decision"], submission)]
+        outcomes = memory.candidate_outcomes()
     finally:
         memory.close()
-    if args.region:
-        rows = [r for r in rows if r["candidate"].region == args.region]
+    made = [r for r in outcomes if power_pool.is_power_pool_accept(r["decision"])
+            and (not args.region or r["candidate"].region == args.region)]
+    rows = [r for r in outcomes if r["candidate"].track is None
+            and power_pool.candidate_reason(r["result"], r["decision"], submission)
+            and (not args.region or r["candidate"].region == args.region)]
+    for r in made:   # theme runs' accepts: ready to submit as Power Pool alphas
+        c = r["candidate"]
+        print(power_pool.accept_line(c, r["result"], r["decision"]))
+        text = power_pool.description_text(c.hypothesis)
+        problems = power_pool.description_problems(text)
+        print("  description" + (f" (fix before submitting: {'; '.join(problems)})"
+                                 if problems else " (paste as is)") + ":")
+        print("    " + (text or "(none)").replace("\n", "\n    "))
+        print(f"  expression: {c.expression}")
+    if made:
+        print(f"{len(made)} Power Pool accept(s) from theme runs. Submit one per idea "
+              "(siblings correlate) and tell me which were submitted.")
     if not rows:
-        print("no Power Pool candidates in memory")
+        if not made:
+            print("no Power Pool candidates in memory")
         return EXIT_OK
+    print("Regular alphas that also qualify (recorded only):")
     for r in rows:
         c = r["candidate"]
         print(power_pool.describe(c, r["result"], submission))
@@ -568,6 +618,36 @@ def _brain_capture(args) -> int:
     return EXIT_OK
 
 
+def _brain_capture_multi(args) -> int:
+    """Send 2-10 candidates as ONE multi-simulation and save BRAIN's raw replies, so the
+    multi-simulation format is known from our own account before the client supports it."""
+    brain_config = load_brain_config(args.brain_config)
+    entries = load_candidate_file(args.candidates)[: args.limit]
+    if not 2 <= len(entries) <= 10:
+        print(f"a multi-simulation needs 2-10 alphas; the file gave {len(entries)}",
+              file=sys.stderr)
+        return EXIT_CONFIG
+    payloads = []
+    for e in entries:
+        try:
+            e.candidate.validate()
+        except SchemaError as exc:
+            print(f"{e.candidate.candidate_id} | invalid | {exc}", file=sys.stderr)
+            return EXIT_SCHEMA
+        payloads.append(simulation_payload(e.candidate, brain_config))
+    out_dir = Path(args.out_dir) / f"multi_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}"
+    print(f"sending {len(payloads)} alphas as one multi-simulation; replies go to {out_dir}",
+          flush=True)
+    summary = capture_multi_simulation(_brain_session(brain_config), payloads, out_dir,
+                                       max_wait=args.max_wait,
+                                       log=lambda m: print(m, flush=True))
+    for note in summary["notes"]:
+        print(f"note: {note}")
+    print(f"done: accepted {summary['accepted']}, children {len(summary['children'])}, "
+          f"alphas {sum(1 for a in summary['alphas'].values() if a)}; see {out_dir}")
+    return EXIT_OK
+
+
 def _brain_operators(args) -> int:
     session = _brain_session(load_brain_config(args.brain_config))
     operators = list_operators(session)
@@ -726,6 +806,9 @@ def _research(args) -> int:
         agents = dataclasses.replace(agents, field_scan=scan)
     plans = load_plan(args.plan)
     seeds = load_seeds(args.plan)
+    theme = load_theme(args.plan)   # a Power Pool theme run (plan 'power_pool' block)
+    if theme is not None and (left := theme.days_left()) is not None and left < 0:
+        raise ConfigError(f"Power Pool theme {theme.name!r} ended on {theme.ends}")
     spec = FastExprSpec.load(args.fastexpr)
     gen_config = load_generator_config(args.generator_config)
     datafields, field_meta = None, {}
@@ -758,7 +841,8 @@ def _research(args) -> int:
                           config=config,
                           playbook=playbook, spec=spec, generator_config=gen_config,
                           memory=memory, datafields=datafields, field_meta=field_meta,
-                          markets=markets, seeds=seeds, seed=args.seed, out=sys.stdout)
+                          markets=markets, seeds=seeds, theme=theme, seed=args.seed,
+                          out=sys.stdout)
         if not args.no_live:   # the dashboard's live page (cli dashboard)
             run.attach_live(LiveStatus(args.data_dir, run.run_id))
         report = run.run(args.rounds, catch_interrupt=True)   # staged Ctrl-C (ResearchRun.run)
@@ -1111,10 +1195,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with pool_admits 'accept': match the latest decisions")
     pl.set_defaults(func=_pool)
 
-    pp = sub.add_parser("power-pool", help="Power Pool candidates in memory (recorded only)")
+    pp = sub.add_parser("power-pool", help="Power Pool accepts from theme runs and other qualifying alphas")
     pp.add_argument("--data-dir", default=str(default_data_dir()))
     pp.add_argument("--config", default="config/thresholds.yaml")
     pp.add_argument("--region", default=None)
+    pp.add_argument("--shape", default=None, metavar="CANDIDATES",
+                    help="check a candidate file against BRAIN's Power Pool shape limits "
+                         "instead of listing memory")
+    pp.add_argument("--fastexpr", default="config/fastexpr.yaml")
+    pp.add_argument("--datafields", default=None, help="catalog to check field names")
     pp.set_defaults(func=_power_pool)
 
     qu = sub.add_parser("quality", help="how plain or crowded a run's fresh alphas were")
@@ -1171,6 +1260,14 @@ def build_parser() -> argparse.ArgumentParser:
     b_cap.add_argument("--out-dir", default="captures")
     b_cap.add_argument("--max-wait", type=float, default=900.0, help="seconds per simulation")
     b_cap.set_defaults(func=_brain_capture)
+    b_mc = bsub.add_parser("capture-multi", help="send 2-10 candidates as one "
+                           "multi-simulation and save BRAIN's raw replies")
+    b_mc.add_argument("--candidates", required=True)
+    b_mc.add_argument("--limit", type=int, default=3, help="alphas in the multi-simulation "
+                      "(2-10, default 3)")
+    b_mc.add_argument("--out-dir", default="captures")
+    b_mc.add_argument("--max-wait", type=float, default=1800.0, help="seconds in all")
+    b_mc.set_defaults(func=_brain_capture_multi)
     b_ops = bsub.add_parser("operators", help="download BRAIN's operator list and diff it "
                             "against the seed list (OQ-10)")
     b_ops.add_argument("--out", default="captures/operators.json")

@@ -46,6 +46,8 @@ Method
       returns lever; it does nothing for a turnover problem). Failure review 2026-11-27: EUR
       Sharpe 1.99 / fitness 0.82 at returns 3.85%, turnover 23% (best case 1.10 for a bar of
       1.0) got only turnover cuts.
+   f. Japan robustness fails (class japan, ASI's LOW_ASI_JPN_SHARPE): the
+      ``japan_harmful_levers`` are out (they lowered BRAIN's Japan Sharpe in memory).
 2. ``measured_alone(fields, market)``: BRAIN results of our alphas in the market that read
    exactly these signal fields (base fields and groups aside), e.g. a partner tested alone.
    ``partner_check`` then refuses a partner whose measured sub-universe ratio is below the
@@ -72,7 +74,8 @@ class FeasibilityConfig:
     enabled: bool = False
     max_mechanical_sharpe_gain: float = 0.10
     rn_support_share: float = 0.9
-    tilt_levers: tuple[str, ...] = ("size_tilt", "liquidity_tilt", "change_universe")
+    tilt_levers: tuple[str, ...] = ("size_tilt", "tilt_base_part", "liquidity_tilt",
+                                    "change_universe")
     tilt_margin: float = 1.0
     max_mechanical_sub_gain: float = 0.10
     blend_min_parent_ratio_share: float = 0.5
@@ -97,6 +100,17 @@ class FeasibilityConfig:
     # not tighten_truncation: truncation 0.02 left every number of that alpha unchanged
     concentration_levers: tuple[str, ...] = ("swap_sibling_field", "backfill_fields",
                                              "rank_transform", "winsorize")
+    # sub-universe is the only failing class and full Sharpe >= this x bar: no blend levers.
+    # BRAIN's sub-universe limit is a share of the alpha's own Sharpe (0.52 in EUR), so more
+    # partner signal raises the limit with it; the ratio has to move (tilt a part, find the
+    # small-cap part). 2026-12-01, EUR lineage r03a265_001: four breadth blends at Sharpe
+    # 1.79-2.99 kept the ratio at 0.36-0.40 against 0.52. 0 = off.
+    sub_room_sharpe_share: float = 1.3
+    # Japan robustness fails (class japan): these levers are out (2026-12-03, ASI repairs in
+    # memory, median change in Japan Sharpe: liquidity tilt -0.50, hump -0.76,
+    # restrict_to_liquid_fields -0.98, breadth blends -0.20)
+    japan_harmful_levers: tuple[str, ...] = ("liquidity_tilt", "hump",
+                                             "restrict_to_liquid_fields", "breadth_blend")
 
     @classmethod
     def from_dict(cls, raw) -> "FeasibilityConfig":
@@ -116,7 +130,8 @@ class FeasibilityConfig:
                 if not isinstance(v, bool):
                     raise ConfigError("agents config: repair.feasibility.enabled must be "
                                       "true or false")
-            elif f.name in ("tilt_levers", "turnover_levers", "concentration_levers"):
+            elif f.name in ("tilt_levers", "turnover_levers", "concentration_levers",
+                            "japan_harmful_levers"):
                 if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
                     raise ConfigError(f"agents config: repair.feasibility.{f.name} must "
                                       f"be a list of lever names")
@@ -132,28 +147,35 @@ def _num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
 
-def sharpe_bar(decision=None, result=None) -> float | None:
-    """BRAIN's LOW_SHARPE limit for the alpha, else our Sharpe gate's threshold."""
-    cv = ((getattr(result, "check_values", None) or {}).get("LOW_SHARPE") or {})
-    if _num(cv.get("limit")):
-        return float(cv["limit"])
-    if decision is not None:
-        for g in decision.gate_results:
-            if g.name in ("sharpe", "brain:LOW_SHARPE") and _num(g.threshold):
-                return float(g.threshold)
+def _gate_threshold(decision, names) -> float | None:
+    for g in getattr(decision, "gate_results", None) or ():
+        if g.name in names and _num(g.threshold):
+            return float(g.threshold)
     return None
+
+
+def sharpe_bar(decision=None, result=None) -> float | None:
+    """The decision's own Sharpe gate threshold (on every regular decision in memory it
+    equals BRAIN's LOW_SHARPE limit; a Power Pool decision's is 1.0 while BRAIN still
+    reports its regular limit, 2026-12-03), else BRAIN's LOW_SHARPE limit."""
+    bar = _gate_threshold(decision, ("sharpe", "brain:LOW_SHARPE"))
+    if bar is not None:
+        return bar
+    cv = ((getattr(result, "check_values", None) or {}).get("LOW_SHARPE") or {})
+    return float(cv["limit"]) if _num(cv.get("limit")) else None
 
 
 def fitness_bar(decision=None, result=None) -> float | None:
-    """BRAIN's LOW_FITNESS limit for the alpha, else our fitness gate's threshold."""
+    """The decision's fitness gate threshold, else BRAIN's LOW_FITNESS limit; None when the
+    decision has gates but no fitness gate (omitted, e.g. Power Pool track)."""
+    bar = _gate_threshold(decision, ("fitness", "brain:LOW_FITNESS"))
+    if bar is not None:
+        return bar
+    gates = getattr(decision, "gate_results", None)
+    if gates and not any(g.name in ("fitness", "brain:LOW_FITNESS") for g in gates):
+        return None
     cv = ((getattr(result, "check_values", None) or {}).get("LOW_FITNESS") or {})
-    if _num(cv.get("limit")):
-        return float(cv["limit"])
-    if decision is not None:
-        for g in decision.gate_results:
-            if g.name in ("fitness", "brain:LOW_FITNESS") and _num(g.threshold):
-                return float(g.threshold)
-    return None
+    return float(cv["limit"]) if _num(cv.get("limit")) else None
 
 
 def best_turnover_fitness(result) -> float | None:
@@ -207,6 +229,15 @@ def _risk_neutralized(result) -> float | None:
     return float(rn["sharpe"]) if _num(rn.get("sharpe")) else None
 
 
+def sub_room(result, failing: Collection[str], bar: float | None,
+             config: FeasibilityConfig) -> bool:
+    """Only sub-universe fails and the full Sharpe has room: >= ``sub_room_sharpe_share``
+    x bar."""
+    s = getattr(result, "sharpe", None)
+    return (bool(config.sub_room_sharpe_share) and set(failing) == {"sub_universe"}
+            and _num(s) and bool(bar) and s >= config.sub_room_sharpe_share * bar)
+
+
 def _parts(name: str) -> list[str]:
     return name[len("combo:"):].split("+") if name.startswith("combo:") else [name]
 
@@ -250,6 +281,11 @@ def blocked(name: str, *, mechanical: bool, decision, result, failing: Collectio
         else:
             return (f"Sharpe needs x{need:.2f}; mechanical levers never raised Sharpe more "
                     f"than x{1 + config.max_mechanical_sharpe_gain:.2f}")
+    if "japan" in failing:
+        hurt = [p for p in parts if p in config.japan_harmful_levers]
+        if hurt:
+            return (f"Japan robustness fails: {', '.join(hurt)} lowered BRAIN's Japan Sharpe "
+                    f"in our ASI repairs (leans to liquid names / adds analyst breadth)")
     if "fitness" in failing:
         # only a fitness failure of an alpha whose Sharpe passes: with Sharpe failing too,
         # fitness follows Sharpe; with turnover failing, the cuts are that class's fix
@@ -264,6 +300,10 @@ def blocked(name: str, *, mechanical: bool, decision, result, failing: Collectio
             return "turnover, not returns, holds fitness down: emphasize_tails is for returns"
     elif RETURNS_LEVER in parts:
         return "emphasize_tails is a fitness lever (returns); fitness does not fail"
+    if sub_room(result, failing, bar, config) and name in BLEND_LEVERS:
+        return (f"only sub-universe fails and Sharpe {s:.2f} is already x{s / bar:.2f} the bar: "
+                f"BRAIN's sub-universe limit rises with Sharpe, so another partner does not "
+                f"close it; the ratio has to move (tilt a part, test the parts)")
     if "sub_universe" in failing:
         floor = sub_floor(decision, result)
         sub = result.sub_universe_sharpe if _num(result.sub_universe_sharpe) else None

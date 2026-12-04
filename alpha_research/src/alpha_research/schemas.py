@@ -86,6 +86,7 @@ FAILURE_CLASSES = (
     "recent_sharpe",      # BRAIN's LOW_2Y_SHARPE / IS_LADDER_SHARPE (consultant level)
     "prod_correlation",   # BRAIN's PROD_CORRELATION: too close to production alphas
     "investability",      # BRAIN's LOW_INVESTABILITY_CONSTRAINED_SHARPE (ASI, JPN)
+    "japan",              # BRAIN's LOW_ASI_JPN_SHARPE: the ASI alpha on its Japanese stocks
     "incomplete",
     "other",
 )
@@ -176,6 +177,12 @@ def normalize_expression(expression: str) -> str:
     return _OPERATOR_RE.sub(lambda m: m.group(1).lower() + "(", compact)
 
 
+# BRAIN's choices for the maxTrade simulation setting (OPTIONS /simulations, 2026-11-10)
+MAX_TRADE_VALUES = ("ON", "OFF")
+POWER_POOL = "power_pool"
+TRACKS = (POWER_POOL,)   # CandidateRecord.track values (None = regular alpha)
+
+
 def experiment_hash(candidate: "CandidateRecord") -> str:
     """Deterministic hash of the normalised expression plus every simulation setting."""
     key = {
@@ -189,6 +196,8 @@ def experiment_hash(candidate: "CandidateRecord") -> str:
         "start_date": candidate.start_date.isoformat(),
         "end_date": candidate.end_date.isoformat(),
     }
+    if candidate.max_trade is not None:   # only when set, so earlier hashes stay the same
+        key["max_trade"] = candidate.max_trade
     blob = json.dumps(key, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
@@ -219,6 +228,15 @@ class CandidateRecord:
     # (levers tried along the parent chain). Both default to a fresh candidate.
     generation: int = 0
     lever: str | None = None
+    # BRAIN's "Max trade" setting (simulation option maxTrade: "ON"/"OFF", default OFF;
+    # captures/consultant_20261110/simulation_options.json). None = not sent (BRAIN's
+    # default). The ASI Power Pool guide asks for ON (BRAIN community post
+    # 45233242695703, 2026-11-23).
+    max_trade: str | None = None
+    # which pool the alpha is made for: None = a regular alpha, "power_pool" = a Power Pool
+    # alpha (owner 2026-12-02: theme runs judged by BRAIN's Power Pool rules, config
+    # thresholds.yaml power_pool). Not a simulation setting, so not in the experiment hash.
+    track: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "CandidateRecord":
@@ -244,6 +262,8 @@ class CandidateRecord:
             model=_opt_str(d, "model"),
             generation=_opt_int(d.get("generation", 0), "generation") or 0,
             lever=_opt_str(d, "lever"),
+            max_trade=_opt_str(d, "max_trade"),
+            track=_opt_str(d, "track"),
         )
 
     def validate(self) -> None:
@@ -271,11 +291,22 @@ class CandidateRecord:
             raise SchemaError("end_date must be after start_date")
         if self.generation < 0:
             raise SchemaError("generation must be >= 0")
+        if self.max_trade is not None and self.max_trade not in MAX_TRADE_VALUES:
+            raise SchemaError(f"max_trade must be one of {list(MAX_TRADE_VALUES)} or null, "
+                              f"got {self.max_trade!r}")
+        if self.track is not None and self.track not in TRACKS:
+            raise SchemaError(f"track must be one of {list(TRACKS)} or null, got {self.track!r}")
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d["start_date"] = self.start_date.isoformat()
         d["end_date"] = self.end_date.isoformat()
+        if d.get("max_trade") is None:
+            # left out when unset: payloads stored before the field existed stay identical
+            # (MemoryStore.put_candidate refuses a different payload under the same id)
+            d.pop("max_trade", None)
+        if d.get("track") is None:
+            d.pop("track", None)   # same reason as max_trade
         return d
 
 
